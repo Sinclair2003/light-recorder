@@ -7,7 +7,7 @@
 <p align="center">简单、专注的 Mac 录音工具。</p>
 
 <p align="center">
-  <a href="https://github.com/Sinclair2003/light-recorder/releases/latest">下载最新版</a> · macOS 15+ · Apple Silicon
+  <a href="https://github.com/Sinclair2003/light-recorder/releases/tag/v0.6.1">下载最新版</a> · macOS 15+ · Apple Silicon
 </p>
 
 ## 功能
@@ -24,7 +24,7 @@
 
 ## 开始使用
 
-1. 在 [发布页面](https://github.com/Sinclair2003/light-recorder/releases) 下载 `LightRecorder-macOS-arm64.zip` 并解压，将「轻录.app」拖入“应用程序”。
+1. 在 [发布页面](https://github.com/Sinclair2003/light-recorder/releases/tag/v0.6.1) 下载 `LightRecorder-macOS-arm64.zip` 并解压，将「轻录.app」拖入“应用程序”。
 2. 打开应用，选择录音来源，按提示授予权限。点击「开始录音」，完成后点击「结束录音」。
 3. 首次使用转写时点击「下载转写模型」。软件会从本项目 GitHub Releases 下载并校验模型和运行环境。下载约需 2.2 GB，安装后的转写可离线运行。
 
