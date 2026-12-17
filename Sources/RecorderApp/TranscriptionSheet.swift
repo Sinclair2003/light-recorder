@@ -31,6 +31,9 @@ struct TranscriptionPanel: View {
                         ScrollView { Text(([entry.interruption].compactMap{$0}+entry.notices).joined(separator:"\n")).textSelection(.enabled) }.frame(maxHeight: 72)
                     }.font(.caption)
                 }
+                if transcription.installingEngine {
+                    HStack { ProgressView().controlSize(.small); Text(transcription.installStatus) }.font(.caption)
+                }
                 if transcription.isRunning {
                     HStack {
                         ProgressView().controlSize(.small)
@@ -59,13 +62,13 @@ struct TranscriptionPanel: View {
                     marks
                 } else if lines.isEmpty {
                     ContentUnavailableView { Label(transcription.isRunning ? "正在转写" : (transcription.transcript == nil ? "暂无转写" : "未检测到语音"), systemImage: "text.alignleft") } description: {
-                        if !transcription.engineAvailable { Text("选择本地 FunASR 环境后即可转写。") }
+                        if !transcription.engineAvailable { Text("首次使用需下载约 2.2 GB 的转写环境和模型，完成后可离线转写。") }
                     } actions: {
                         if !transcription.isRunning {
-                            Button(transcription.engineAvailable ? "开始转写" : "选择环境…") {
+                            Button(transcription.engineAvailable ? "开始转写" : "下载转写模型") {
                                 if transcription.engineAvailable { transcription.start(audio: audio, recorderBusy: recorder.busy) }
-                                else { transcription.selectEngine() }
-                            }.buttonStyle(.borderedProminent).disabled(recorder.busy)
+                                else { transcription.downloadEngine() }
+                            }.buttonStyle(.borderedProminent).disabled(recorder.busy || transcription.installingEngine)
                         }
                     }
                 } else {
@@ -140,6 +143,9 @@ struct TranscriptionPanel: View {
                 Task { await recorder.materials.generate(audio: audio, folders: review.value.folders, meetingStart: review.value.began, transcription: transcription) }
             }.disabled(recorder.busy || transcription.isRunning || recorder.materials.isGenerating)
             Divider()
+            if !transcription.engineAvailable {
+                Button("下载转写模型") { transcription.downloadEngine() }.disabled(transcription.installingEngine)
+            }
             Button("重新转写") { transcription.start(audio: audio, recorderBusy: recorder.busy) }
                 .disabled(recorder.busy || transcription.isRunning || !transcription.engineAvailable)
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([audio]) }

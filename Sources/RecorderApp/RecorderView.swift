@@ -131,6 +131,10 @@ struct RecorderView: View {
                 Button("刷新麦克风") { recorder.refreshDevices() }
             }
             Toggle("带截图的录音结束后自动转写并导出副本到桌面", isOn: $autoExport)
+            if !transcription.engineAvailable {
+                Button(transcription.installingEngine ? transcription.installStatus : "下载转写模型（约 2.2 GB）") { transcription.downloadEngine() }
+                    .disabled(transcription.installingEngine)
+            }
             Button("选择本地转写环境…") { transcription.selectEngine() }.disabled(transcription.isRunning)
             Text("关闭窗口后仍会录音。录音时暂停回放，避免重复收音。").font(.caption).foregroundStyle(.secondary)
             ForEach(recorder.recoveries) { item in

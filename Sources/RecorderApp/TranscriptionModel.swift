@@ -44,6 +44,23 @@ final class TranscriptionModel: ObservableObject {
     @Published private(set) var sourceChanged = false
     @Published var useSpeakerLabels = false
     @Published private(set) var engineRoot: URL?
+    @Published private(set) var installingEngine = false
+    @Published private(set) var installStatus = ""
+
+    func downloadEngine() {
+        guard !installingEngine, !isRunning else { return }
+        installingEngine = true
+        error = nil
+        Task {
+            do {
+                let location = try await EngineInstaller.install { text in self.installStatus = text }
+                engineRoot = location
+                UserDefaults.standard.set(location.path, forKey: defaultsKey)
+                installStatus = "转写环境已安装，可以开始转写。"
+            } catch { self.error = "转写环境安装失败：" + error.localizedDescription }
+            installingEngine = false
+        }
+    }
 
     private var process: Process?
     private var jobDirectory: URL?
@@ -55,7 +72,7 @@ final class TranscriptionModel: ObservableObject {
     private let defaultsKey = "transcriptionEngineRoot"
     private let fileManager = FileManager.default
     private let storageRoot: URL
-    private static let modelNames = [
+    nonisolated private static let modelNames = [
         "iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
         "iic--speech_fsmn_vad_zh-cn-16k-common-pytorch",
         "iic--punc_ct-transformer_cn-en-common-vocab471067-large",
@@ -68,6 +85,8 @@ final class TranscriptionModel: ObservableObject {
         if let configured = UserDefaults.standard.string(forKey: defaultsKey),
            Self.engineIsValid(URL(fileURLWithPath: configured, isDirectory: true), speaker: false) {
             engineRoot = URL(fileURLWithPath: configured, isDirectory: true)
+        } else if Self.engineIsValid(EngineInstaller.root, speaker: false) {
+            engineRoot = EngineInstaller.root
         } else if let bundled = Bundle.main.resourceURL?.appendingPathComponent("FunASREngine", isDirectory: true),
                   Self.engineIsValid(bundled, speaker: false) {
             engineRoot = bundled
@@ -344,11 +363,11 @@ final class TranscriptionModel: ObservableObject {
         transcript = nil; resultURL = nil; sourceChanged = false
     }
 
-    private static func python(in root: URL) -> URL {
+    nonisolated private static func python(in root: URL) -> URL {
         let bundled = root.appendingPathComponent("python/bin/python3.11")
         return FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : root.appendingPathComponent(".venv/bin/python")
     }
-    private static func engineIsValid(_ root: URL, speaker: Bool) -> Bool {
+    nonisolated static func engineIsValid(_ root: URL, speaker: Bool) -> Bool {
         guard FileManager.default.isExecutableFile(atPath: python(in: root).path) else { return false }
         let models = root.appendingPathComponent(".cache/modelscope/models", isDirectory: true)
         return (speaker ? modelNames : Array(modelNames.prefix(3))).allSatisfy { name in

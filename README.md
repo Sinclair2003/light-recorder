@@ -20,20 +20,13 @@
 - **重点和笔记**　录制或回听时添加时间标记，笔记随录音保存到本机。
 - **安心留在本地**：无需账号或额外驱动；关闭窗口后，菜单栏继续录音。
 
-完整安装包包含本地 FunASR 转写环境及模型，解压后即可离线转写。
+转写环境和模型在首次使用时按需下载到本地。
 
 ## 开始使用
 
-1. 在 [发布页面](https://github.com/Sinclair2003/light-recorder/releases) 下载最新版本的两个安装包分卷及 `SHA256SUMS.txt`，放在同一文件夹。
-2. 在终端进入该文件夹，运行以下命令校验并合并安装包，然后解压，将「轻录.app」拖入“应用程序”。
-
-   ```sh
-   shasum -a 256 -c SHA256SUMS.txt
-   cat LightRecorder-v0.6.0.zip.part-aa LightRecorder-v0.6.0.zip.part-ab > LightRecorder-v0.6.0.zip
-   unzip LightRecorder-v0.6.0.zip
-   ```
-
-3. 打开应用，选择录音来源，按提示授予权限。点击「开始录音」，完成后点击「结束录音」。
+1. 在 [发布页面](https://github.com/Sinclair2003/light-recorder/releases) 下载 `LightRecorder-macOS-arm64.zip` 并解压，将「轻录.app」拖入“应用程序”。
+2. 打开应用，选择录音来源，按提示授予权限。点击「开始录音」，完成后点击「结束录音」。
+3. 首次使用转写时点击「下载转写模型」。软件会从本项目 GitHub Releases 下载并校验模型和运行环境。下载约需 2.2 GB，安装后的转写可离线运行。
 
 录音只保存在本机，可自行选择保存位置。双路录音建议戴耳机；设备切换可能短暂静音，录制时请勿合盖或主动睡眠。
 
@@ -51,4 +44,4 @@
 
 ## 转写模型及第三方组件
 
-安装包含 FunASR 本地运行环境，以及 ModelScope 的 Paraformer 语音识别、FSMN VAD、CT-Transformer 标点和 CAM++ 说话人模型。这四个模型的模型卡声明为 Apache License 2.0。各模型卡和 Python 依赖许可文件保留在应用的 `Contents/Resources/FunASREngine` 中。
+转写环境包含 FunASR 本地运行环境，以及 ModelScope 的 Paraformer 语音识别、FSMN VAD、CT-Transformer 标点和 CAM++ 说话人模型。这四个模型的模型卡声明为 Apache License 2.0。各模型卡和 Python 依赖许可文件保留在下载的 `~/Library/Application Support/LightRecorder/Engines/v0.6.1/FunASREngine` 中。
