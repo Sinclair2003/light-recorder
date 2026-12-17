@@ -65,6 +65,7 @@ struct SelfTestMain {
         let decoder = PCMDecoderTests()
         let features = NewFeatureTests()
         let controls = SessionControlTests()
+        let meeting = MeetingCaptureTests()
         let tests: [(String, CheckSuite, () async throws -> Void)] = [
             ("pause_timeline_excludes_intervals", controls, controls.testTimelineExcludesPausesAndKeepsHistory),
             ("pipeline_pause_resume_same_file", controls, controls.testPauseResumeDropsPausedAndPrefilledAudio),
@@ -74,6 +75,15 @@ struct SelfTestMain {
             ("paused_mode_change_and_permission_delta", controls, controls.testModeChangeWhilePausedAndPermissionDelta),
             ("trash_synthetic_fixture_and_restore", controls, controls.testTrashSyntheticFixtureAndRestore),
             ("trash_rejects_unsafe_targets", controls, controls.testTrashRejectsFoldersAndNonAudioFiles),
+            ("meeting_frame_change_and_settings", meeting, meeting.testFrameChangeAndSettings),
+            ("review_search_and_time", meeting, meeting.testReviewSearchAndTime),
+            ("meeting_saved_view_comparison", meeting, meeting.testSavedViewComparison),
+            ("meeting_content_hash_and_duplicate_filter", meeting, meeting.testContentHashAndDuplicateFilter),
+            ("meeting_live_settings_update", meeting, meeting.testLiveSettingsUpdate),
+            ("meeting_visible_content_detection", meeting, meeting.testVisibleContentDetection),
+            ("meeting_session_scan_and_screenshot_order", meeting, meeting.testSessionScanAndScreenshotOrder),
+            ("meeting_session_trash_rejects_unsafe_targets", meeting, meeting.testSessionTrashRejectsUnsafeTargets),
+            ("meeting_trash_rejects_unsafe_targets", meeting, meeting.testTrashRejectsUnsafeTargets),
             ("recording_mode_and_input_fallback", features, features.testRoutingAndModePolicy),
             ("reconnect_generation_and_backoff", features, features.testReconnectGenerationAndBackoff),
             ("pipeline_mode_isolation", features, features.testPipelineModeIsolation),

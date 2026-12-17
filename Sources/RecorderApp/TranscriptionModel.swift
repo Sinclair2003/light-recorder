@@ -36,7 +36,10 @@ final class TranscriptionModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var completedChunks = 0
     @Published private(set) var totalChunks = 0
-    @Published private(set) var transcript: TranscriptDocument?
+    @Published private(set) var revision = 0
+    @Published private(set) var transcript: TranscriptDocument? {
+        didSet { revision &+= 1 }
+    }
     @Published private(set) var resultURL: URL?
     @Published private(set) var sourceChanged = false
     @Published var useSpeakerLabels = false
@@ -293,12 +296,26 @@ final class TranscriptionModel: ObservableObject {
     }
 
     private func directory(for url: URL) -> URL {
-        let digest = SHA256.hash(data: Data(url.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        return storageRoot.appendingPathComponent(digest, isDirectory: true)
+        storageRoot.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
     }
 
-    private func loadLatest(for url: URL, preferredJob: URL? = nil) {
-        let root = directory(for: url)
+    func searchLibrary(_ key: String, urls: [URL]) async -> Set<URL> {
+        let base = storageRoot
+        let task = Task.detached(priority: .utility) {
+            var matches = Set<URL>()
+            for url in urls {
+                if Task.isCancelled { break }
+                let root = base.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
+                if let (_, document) = Self.latest(url, root: root, preferredJob: nil),
+                   document.text.localizedCaseInsensitiveContains(key) { matches.insert(url) }
+            }
+            return matches
+        }
+        return await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+    }
+
+    nonisolated private static func latest(_ url: URL, root: URL, preferredJob: URL?) -> (URL, TranscriptDocument)? {
+        let fileManager = FileManager.default
         let jobs = ((try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? [])
             .sorted { ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) }
         let ordered = (preferredJob.map { [$0] } ?? []) + jobs.filter { $0 != preferredJob }
@@ -306,14 +323,23 @@ final class TranscriptionModel: ObservableObject {
             for name in ["speaker.json", "baseline.json", "speaker.partial.json", "baseline.partial.json"] {
                 let candidate = job.appendingPathComponent(name)
                 if let data = try? Data(contentsOf: candidate), let document = try? JSONDecoder().decode(TranscriptDocument.self, from: data), document.audio_file == url.standardizedFileURL.path {
-                    let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-                    let bytes = (attributes?[.size] as? NSNumber)?.int64Value
-                    let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
-                    sourceChanged = (document.source_size_bytes != nil && bytes != document.source_size_bytes)
-                        || (document.source_mtime_ns != nil && modified.map { abs($0 - Double(document.source_mtime_ns!) / 1_000_000_000) > 0.01 } != false)
-                    transcript = document; resultURL = candidate; return
+                    return (candidate, document)
                 }
             }
+        }
+        return nil
+    }
+
+    private func loadLatest(for url: URL, preferredJob: URL? = nil) {
+        if let (candidate, document) = Self.latest(url, root: directory(for: url), preferredJob: preferredJob) {
+            let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+            let bytes = (attributes?[.size] as? NSNumber)?.int64Value
+            let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
+            sourceChanged = (document.source_size_bytes != nil && bytes != document.source_size_bytes)
+                || (document.source_mtime_ns != nil && modified.map { abs($0 - Double(document.source_mtime_ns!) / 1_000_000_000) > 0.01 } != false)
+            transcript = document
+            resultURL = candidate
+            return
         }
         transcript = nil; resultURL = nil; sourceChanged = false
     }

@@ -10,6 +10,7 @@ public final class PlaybackController: NSObject, ObservableObject, AVAudioPlayer
     @Published public private(set) var isPlaying = false
     @Published public private(set) var error: String?
     @Published public var volume: Float = 1 { didSet { player?.volume = volume } }
+    @Published public var rate: Float = 1 { didSet { player?.rate = rate } }
     private var player: AVAudioPlayer?
     private var timer: Timer?
     private var stoppedManually = true
@@ -23,7 +24,7 @@ public final class PlaybackController: NSObject, ObservableObject, AVAudioPlayer
         self.url = url; duration = 0; position = 0; error = nil
         do {
             let audio = try AVAudioPlayer(contentsOf: url)
-            audio.delegate = self; audio.volume = volume
+            audio.delegate = self; audio.volume = volume; audio.enableRate = true; audio.rate = rate
             guard audio.prepareToPlay() else { throw PlaybackError.unavailable }
             player = audio; duration = audio.duration
             return true

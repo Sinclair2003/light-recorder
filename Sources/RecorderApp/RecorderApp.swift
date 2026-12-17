@@ -7,17 +7,23 @@ struct LightRecorderApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var recorder = RecorderModel()
     @StateObject private var transcription = TranscriptionModel()
+    @StateObject private var meetingCapture = MeetingCaptureModel()
 
     var body: some Scene {
         WindowGroup("轻录", id: "recorder") {
             RecorderView().environmentObject(recorder).environmentObject(transcription)
+                .environmentObject(meetingCapture)
                 .onAppear {
+                    meetingCapture.recorder = recorder
+                    recorder.capture = meetingCapture
+                    recorder.transcription = transcription
                     delegate.recorder = recorder
                     delegate.transcription = transcription
+                    delegate.meetingCapture = meetingCapture
                     delegate.applyWindowLayout()
                 }
         }
-        .defaultSize(width: 940, height: 700)
+        .defaultSize(width: 1190, height: 760)
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(replacing: .newItem) {}
@@ -26,7 +32,7 @@ struct LightRecorderApp: App {
             }
         }
         MenuBarExtra {
-            MenuBarContent(recorder: recorder, transcription: transcription)
+            MenuBarContent(recorder: recorder, transcription: transcription, meetingCapture: meetingCapture)
         } label: {
             if recorder.recording {
                 Label("\(recorder.timeText)", systemImage: "record.circle.fill")
@@ -43,6 +49,7 @@ struct LightRecorderApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var recorder: RecorderModel?
     weak var transcription: TranscriptionModel?
+    weak var meetingCapture: MeetingCaptureModel?
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -53,12 +60,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applyWindowLayout() {
         // Restore the two-column window once, then respect the user's resizing.
-        guard UserDefaults.standard.integer(forKey: "uiLayoutVersion") < 5 else { return }
+        guard UserDefaults.standard.integer(forKey: "uiLayoutVersion") < 6 else { return }
         DispatchQueue.main.async {
             guard let window = NSApp.windows.first(where: { $0.identifier?.rawValue.contains("recorder") == true || $0.title == "轻录" }) else { return }
-            window.setContentSize(NSSize(width: 940, height: 700))
+            window.setContentSize(NSSize(width: 1190, height: 760))
             window.center()
-            UserDefaults.standard.set(5, forKey: "uiLayoutVersion")
+            UserDefaults.standard.set(6, forKey: "uiLayoutVersion")
         }
     }
 
@@ -72,37 +79,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "继续转写")
             alert.addButton(withTitle: "停止并退出")
             guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
-            transcription.cancelThen { sender.reply(toApplicationShouldTerminate: true) }
-            return .terminateLater
-        }
-        guard let recorder, recorder.busy else { return .terminateNow }
-        if recorder.phase == .recording || recorder.paused, !terminating {
-            terminating = true
-            Task { @MainActor in
-                await recorder.stop()
-                terminating = false
-                // A failed export stays visible and recoverable instead of silently quitting.
-                sender.reply(toApplicationShouldTerminate: recorder.errorMessage == nil)
+            transcription.cancelThen {
+                Task { @MainActor in
+                    // 转写与截图可能同时存在，退出前先收尾截图会话。
+                    await self.meetingCapture?.prepareForTermination()
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
             }
             return .terminateLater
         }
-        let alert = NSAlert()
-        alert.messageText = "正在准备或保存录音"
-        alert.informativeText = "请等待完成后退出。录音缓存会持续保留。"
-        alert.runModal()
-        return .terminateCancel
+        if let recorder, recorder.busy {
+            if recorder.phase == .recording || recorder.paused, !terminating {
+                terminating = true
+                Task { @MainActor in
+                    await recorder.stop(generateMaterials: false)
+                    // 录音与截图可同时存在，退出前一并收尾截图会话。
+                    await meetingCapture?.prepareForTermination()
+                    terminating = false
+                    // A failed export stays visible and recoverable instead of silently quitting.
+                    sender.reply(toApplicationShouldTerminate: recorder.errorMessage == nil)
+                }
+                return .terminateLater
+            }
+            let alert = NSAlert()
+            alert.messageText = "正在准备或保存录音"
+            alert.informativeText = "请等待完成后退出。录音缓存会持续保留。"
+            alert.runModal()
+            return .terminateCancel
+        }
+        // 录音不在进行或保存中：只有截图监测或未收尾的手动截图会话需要先安全收尾。
+        if meetingCapture?.isMonitoring == true || meetingCapture?.currentSessionDirectory != nil, !terminating {
+            terminating = true
+            Task { @MainActor in
+                await meetingCapture?.prepareForTermination()
+                terminating = false
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+        return .terminateNow
     }
 }
 
 struct MenuBarContent: View {
     @ObservedObject var recorder: RecorderModel
     @ObservedObject var transcription: TranscriptionModel
+    @ObservedObject var meetingCapture: MeetingCaptureModel
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
         Text("轻录 · \(recorder.phaseText)")
         Text(recorder.mode.title)
         if transcription.isRunning { Text("转写 Beta · \(transcription.status)") }
+        if meetingCapture.isMonitoring { Text("会议截图 · 正在监测") }
         if recorder.hasSession { Text(recorder.timeText) }
         Button("显示录音窗口") {
             openWindow(id: "recorder")
