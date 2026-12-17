@@ -36,11 +36,31 @@ final class TranscriptionModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var completedChunks = 0
     @Published private(set) var totalChunks = 0
-    @Published private(set) var transcript: TranscriptDocument?
+    @Published private(set) var revision = 0
+    @Published private(set) var transcript: TranscriptDocument? {
+        didSet { revision &+= 1 }
+    }
     @Published private(set) var resultURL: URL?
     @Published private(set) var sourceChanged = false
     @Published var useSpeakerLabels = false
     @Published private(set) var engineRoot: URL?
+    @Published private(set) var installingEngine = false
+    @Published private(set) var installStatus = ""
+
+    func downloadEngine() {
+        guard !installingEngine, !isRunning else { return }
+        installingEngine = true
+        error = nil
+        Task {
+            do {
+                let location = try await EngineInstaller.install { text in self.installStatus = text }
+                engineRoot = location
+                UserDefaults.standard.set(location.path, forKey: defaultsKey)
+                installStatus = "转写环境已安装，可以开始转写。"
+            } catch { self.error = "转写环境安装失败：" + error.localizedDescription }
+            installingEngine = false
+        }
+    }
 
     private var process: Process?
     private var jobDirectory: URL?
@@ -52,7 +72,7 @@ final class TranscriptionModel: ObservableObject {
     private let defaultsKey = "transcriptionEngineRoot"
     private let fileManager = FileManager.default
     private let storageRoot: URL
-    private static let modelNames = [
+    nonisolated private static let modelNames = [
         "iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
         "iic--speech_fsmn_vad_zh-cn-16k-common-pytorch",
         "iic--punc_ct-transformer_cn-en-common-vocab471067-large",
@@ -65,6 +85,8 @@ final class TranscriptionModel: ObservableObject {
         if let configured = UserDefaults.standard.string(forKey: defaultsKey),
            Self.engineIsValid(URL(fileURLWithPath: configured, isDirectory: true), speaker: false) {
             engineRoot = URL(fileURLWithPath: configured, isDirectory: true)
+        } else if Self.engineIsValid(EngineInstaller.root, speaker: false) {
+            engineRoot = EngineInstaller.root
         } else if let bundled = Bundle.main.resourceURL?.appendingPathComponent("FunASREngine", isDirectory: true),
                   Self.engineIsValid(bundled, speaker: false) {
             engineRoot = bundled
@@ -293,12 +315,26 @@ final class TranscriptionModel: ObservableObject {
     }
 
     private func directory(for url: URL) -> URL {
-        let digest = SHA256.hash(data: Data(url.standardizedFileURL.path.utf8)).map { String(format: "%02x", $0) }.joined()
-        return storageRoot.appendingPathComponent(digest, isDirectory: true)
+        storageRoot.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
     }
 
-    private func loadLatest(for url: URL, preferredJob: URL? = nil) {
-        let root = directory(for: url)
+    func searchLibrary(_ key: String, urls: [URL]) async -> Set<URL> {
+        let base = storageRoot
+        let task = Task.detached(priority: .utility) {
+            var matches = Set<URL>()
+            for url in urls {
+                if Task.isCancelled { break }
+                let root = base.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
+                if let (_, document) = Self.latest(url, root: root, preferredJob: nil),
+                   document.text.localizedCaseInsensitiveContains(key) { matches.insert(url) }
+            }
+            return matches
+        }
+        return await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+    }
+
+    nonisolated private static func latest(_ url: URL, root: URL, preferredJob: URL?) -> (URL, TranscriptDocument)? {
+        let fileManager = FileManager.default
         let jobs = ((try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? [])
             .sorted { ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) }
         let ordered = (preferredJob.map { [$0] } ?? []) + jobs.filter { $0 != preferredJob }
@@ -306,23 +342,32 @@ final class TranscriptionModel: ObservableObject {
             for name in ["speaker.json", "baseline.json", "speaker.partial.json", "baseline.partial.json"] {
                 let candidate = job.appendingPathComponent(name)
                 if let data = try? Data(contentsOf: candidate), let document = try? JSONDecoder().decode(TranscriptDocument.self, from: data), document.audio_file == url.standardizedFileURL.path {
-                    let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-                    let bytes = (attributes?[.size] as? NSNumber)?.int64Value
-                    let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
-                    sourceChanged = (document.source_size_bytes != nil && bytes != document.source_size_bytes)
-                        || (document.source_mtime_ns != nil && modified.map { abs($0 - Double(document.source_mtime_ns!) / 1_000_000_000) > 0.01 } != false)
-                    transcript = document; resultURL = candidate; return
+                    return (candidate, document)
                 }
             }
+        }
+        return nil
+    }
+
+    private func loadLatest(for url: URL, preferredJob: URL? = nil) {
+        if let (candidate, document) = Self.latest(url, root: directory(for: url), preferredJob: preferredJob) {
+            let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+            let bytes = (attributes?[.size] as? NSNumber)?.int64Value
+            let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
+            sourceChanged = (document.source_size_bytes != nil && bytes != document.source_size_bytes)
+                || (document.source_mtime_ns != nil && modified.map { abs($0 - Double(document.source_mtime_ns!) / 1_000_000_000) > 0.01 } != false)
+            transcript = document
+            resultURL = candidate
+            return
         }
         transcript = nil; resultURL = nil; sourceChanged = false
     }
 
-    private static func python(in root: URL) -> URL {
+    nonisolated private static func python(in root: URL) -> URL {
         let bundled = root.appendingPathComponent("python/bin/python3.11")
         return FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : root.appendingPathComponent(".venv/bin/python")
     }
-    private static func engineIsValid(_ root: URL, speaker: Bool) -> Bool {
+    nonisolated static func engineIsValid(_ root: URL, speaker: Bool) -> Bool {
         guard FileManager.default.isExecutableFile(atPath: python(in: root).path) else { return false }
         let models = root.appendingPathComponent(".cache/modelscope/models", isDirectory: true)
         return (speaker ? modelNames : Array(modelNames.prefix(3))).allSatisfy { name in

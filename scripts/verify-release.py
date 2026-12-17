@@ -26,7 +26,11 @@ required = {'recording_mode_and_input_fallback', 'reconnect_generation_and_backo
             'mix_mono_stereo', 'silence_preserves_time', 'resample_44100_to_48000', 'clipping_and_ring_wrap',
             'duplicate_buffers', 'invalid_audio_and_backlog', 'pre_roll_trim', 'four_hour_timeline_OFFLINE',
             'pcm_segments_to_aac', 'active_segment_crash_recovery', 'missing_segment_preserves_cache',
-            'export_retry_new_destination', 'invalid_and_empty_recording', 'four_hour_disk_aac_OFFLINE'}
+            'export_retry_new_destination', 'invalid_and_empty_recording', 'four_hour_disk_aac_OFFLINE',
+            'review_search_and_time', 'meeting_saved_view_comparison', 'meeting_frame_change_and_settings', 'meeting_content_hash_and_duplicate_filter',
+            'meeting_live_settings_update', 'meeting_visible_content_detection',
+            'meeting_session_scan_and_screenshot_order', 'meeting_session_trash_rejects_unsafe_targets',
+            'meeting_trash_rejects_unsafe_targets'}
 assert {item['name'] for item in report['results']} == required
 assert all(item['status'] == 'passed' for item in report['results'])
 assert report['evidence'] == 'synthetic_offline_only_no_microphone_or_system_capture'
@@ -67,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='light-recorder-package-check-') as dire
 with (app / 'Contents/Info.plist').open('rb') as handle:
     identity = plistlib.load(handle)
 assert identity['CFBundleIdentifier'] == 'cn.local.lightrecorder'
-assert identity['CFBundleShortVersionString'] == '0.5.2'
+assert identity['CFBundleShortVersionString'] == '0.6.0'
 engine = app / 'Contents/Resources/FunASREngine'
 assert (engine / 'python/bin/python3.11').is_file()
 assert (engine / '.cache/modelscope/models').is_dir()
@@ -76,6 +80,10 @@ paths = [root / 'Package.swift', *sorted((root / 'Sources').rglob('*.swift')),
          *sorted((root / 'Tests').rglob('*.swift')), *sorted((root / 'scripts').glob('*')),
          root / 'Resources/Info.plist', root / 'Resources/LightRecorder.icns', root / 'Resources/AppIcon.png',
          root / 'Resources/TranscribeWorker.py', root / 'Tests/TranscriptionWorkerTests.py']
+digest = hashlib.sha256()
+with archive_path.open('rb') as stream:
+    for block in iter(lambda: stream.read(1024 * 1024), b''):
+        digest.update(block)
 manifest = {
     'created_at': datetime.now(timezone.utc).isoformat(),
     'evidence': report['evidence'],
@@ -83,7 +91,7 @@ manifest = {
     'installed_app': str(app), 'archive': str(archive_path),
     'version': identity['CFBundleShortVersionString'],
     'offline_checks_passed': len(report['results']),
-    'offline_report_note': 'Existing recorder-core synthetic baseline; no new 4-hour recording test implied.',
+    'offline_report_note': 'Synthetic four-hour timeline and disk export included, without microphone or system capture.',
     'transcription_worker_unit_tests': 'passed',
     'standalone_transcription_runtime': 'included',
     'installed_and_extracted_signatures': 'codesign --verify --strict passed',
@@ -92,12 +100,12 @@ manifest = {
     'installed_binary_matches_current_build_without_signature': True,
     'sha256': {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if p.is_file()},
     'binary_sha256': hashlib.sha256(installed_binary).hexdigest(),
-    'archive_sha256': hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+    'archive_sha256': digest.hexdigest(),
 }
 verification = root / 'docs/verification'
 verification.mkdir(exist_ok=True, parents=True)
 shutil.copyfile(report_path, verification / 'final-test-report.json')
 shutil.copyfile(root / 'artifacts/final-test-run.log', verification / 'final-test-run.log')
 (verification / 'release-manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
-print('PASS: prior recorder offline baseline, transcription worker checks, installed/extracted signature and bundle consistency.')
+print('PASS: recorder offline tests, transcription worker checks, installed/extracted signature and bundle consistency.')
 print('Actual microphone/system capture remains pending user-started acceptance.')

@@ -32,6 +32,61 @@ final class RecorderModel: ObservableObject {
     @Published private(set) var deletingRecording = false
     @Published private var sourceProblems: [AudioSource: String] = [:]
     let playback = PlaybackController()
+    let review = ReviewStore()
+    let materials = MeetingMaterialsModel()
+    weak var capture: MeetingCaptureModel?
+    weak var transcription: TranscriptionModel?
+    @Published var pairScreens = UserDefaults.standard.bool(forKey: "pairScreens") {
+        didSet { UserDefaults.standard.set(pairScreens, forKey: "pairScreens") }
+    }
+    @Published var captureNotice: String?
+    @Published var liveReview = ReviewRecord()
+    @Published var imported: [URL] = []
+    @Published var preparingScreens = false
+    private var pauseDate: Date?
+    private var ownsCapture = false
+
+    func rememberFolder(_ folder: URL?) {
+        guard hasSession, let folder else { return }
+        ownsCapture = true
+        captureNotice = nil
+        if !liveReview.folders.contains(folder.path) { liveReview.folders.append(folder.path) }
+    }
+
+    func beginScreens() async {
+        guard let capture, recording, !preparingScreens, !capture.isBusy else { return }
+        preparingScreens = true
+        defer { preparingScreens = false }
+        let epoch = liveReview.began
+        if !capture.isMonitoring {
+            if !capture.explicitWindow {
+                guard await capture.chooseBestMeetingWindow() != nil else {
+                    captureNotice = "未找到腾讯会议窗口，正在仅录音。可在截图设置中指定窗口。"
+                    return
+                }
+            }
+            guard recording, liveReview.began == epoch, pairScreens else { return }
+            capture.autoCapture = true
+            await capture.startMonitoring()
+            if !recording || liveReview.began != epoch {
+                await capture.stopMonitoring()
+                return
+            }
+        }
+        guard capture.isMonitoring else {
+            captureNotice = capture.errorMessage ?? capture.statusText
+            return
+        }
+        capture.autoCapture = true
+        captureNotice = nil
+        rememberFolder(capture.currentSessionDirectory)
+    }
+
+    func setScreens(_ enabled: Bool) async {
+        pairScreens = enabled
+        if enabled && recording { await beginScreens() }
+        else if !enabled && ownsCapture { capture?.autoCapture = false }
+    }
     private(set) var sessionsRoot: URL
     private var pipeline: CapturePipeline?
     private var systemCapture: SystemAudioCapture?
@@ -135,7 +190,7 @@ final class RecorderModel: ObservableObject {
             refreshingLibrary = false
             if libraryNeedsRefresh { libraryNeedsRefresh = false; refreshLibrary(); return }
             if let selected = pendingLibrarySelection, !busy { pendingLibrarySelection = nil; _ = playback.load(selected) }
-            else if let current = playback.url, !recordings.contains(where: { $0.url == current }), !busy { playback.clear() }
+            else if let current = playback.url, !recordings.contains(where: { $0.url == current }), !imported.contains(current), !busy { playback.clear() }
         }
     }
 
@@ -151,11 +206,12 @@ final class RecorderModel: ObservableObject {
     }
 
     func start() async {
-        guard phase == .idle, !deletingRecording else { return }
+        guard phase == .idle, capture?.isBusy != true, !deletingRecording, !preparingScreens, !materials.isGenerating, transcription?.isRunning != true else { return }
         playback.pause()
         let selectedMode = mode
         phase = .starting; errorMessage = nil; lastFile = nil; duration = 0
         systemLevel = 0; micLevel = 0; routeNotice = nil; sourceProblems = [:]; previousRouteNotice = nil
+        if let capture, !capture.isMonitoring, capture.currentSessionDirectory != nil { await capture.stopMonitoring() }
         do {
             try await authorize(selectedMode.sources)
             refreshDevices()
@@ -163,6 +219,10 @@ final class RecorderModel: ObservableObject {
             try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
             guard try RecordingSession.freeBytes(at: sessionsRoot) > 512 * 1_024 * 1_024 else { throw RecordingError.diskSpace }
             let session = try RecordingSession(root: sessionsRoot, destination: destination, mode: selectedMode)
+            liveReview = ReviewRecord(began: Date())
+            pauseDate = nil
+            captureNotice = nil
+            ownsCapture = false
             let processor = CapturePipeline(session: session, mode: selectedMode)
             pipeline = processor
             processor.onMeter = { [weak self, weak processor] system, mic, elapsed in
@@ -206,6 +266,8 @@ final class RecorderModel: ObservableObject {
             micBackoff.succeeded(); systemBackoff.succeeded()
             message = "\(selectedMode.title) · 关闭窗口后继续录制。"
             startDeviceTimer()
+            if pairScreens { await beginScreens() }
+            else if capture?.isMonitoring == true { captureNotice = "独立截图监测仍在运行，可在截图设置中停止。" }
         } catch {
             let processor = pipeline
             await stopSources()
@@ -300,6 +362,8 @@ final class RecorderModel: ObservableObject {
 
     func pause() async {
         guard recording, !changingControls, !reconciling, let processor = pipeline else { return }
+        pauseDate = Date()
+        if ownsCapture { capture?.autoCapture = false }
         phase = .pausing; deviceTimer?.invalidate(); deviceTimer = nil
         let time = CMClockGetTime(CMClockGetHostTimeClock())
         await processor.freeze(at: time)
@@ -324,7 +388,11 @@ final class RecorderModel: ObservableObject {
         catch { phase = .paused; errorMessage = error.localizedDescription; return }
         guard pipeline === processor, phase == .resuming else { return }
         do {
+            let resumed = Date()
             try await processor.resume(at: CMClockGetTime(CMClockGetHostTimeClock()))
+            if let pauseDate { liveReview.pauses.append(pauseDate...max(pauseDate, resumed)) }
+            pauseDate = nil
+            if ownsCapture && pairScreens { capture?.autoCapture = true }
             holdAwake(); processor.note("继续录音。")
             nextMicRetry = .distantPast; nextSystemRetry = .distantPast
             micBackoff.succeeded(); systemBackoff.succeeded()
@@ -422,16 +490,25 @@ final class RecorderModel: ObservableObject {
         }
     }
 
-    func stop(interruption: String? = nil) async {
+    func stop(interruption: String? = nil, generateMaterials: Bool = true) async {
         guard phase == .recording || phase == .paused || phase == .starting || phase == .resuming, let processor = pipeline else { return }
+        if let pauseDate { liveReview.pauses.append(pauseDate...max(pauseDate, Date())) }
+        pauseDate = nil
         phase = .stopping
         let cutoff = CMClockGetTime(CMClockGetHostTimeClock())
         deviceTimer?.invalidate(); deviceTimer = nil
         await processor.freeze(at: cutoff)
         await stopSources()
+        if ownsCapture {
+            await capture?.stopMonitoring()
+            ownsCapture = false
+        }
         do {
             let session = try await processor.finish(at: cutoff, interruption: interruption)
-            cleanupCapture(); await export(session)
+            cleanupCapture()
+            do { try JSONEncoder().encode(liveReview).write(to: session.directory.appendingPathComponent("review.json"), options: .atomic) }
+            catch { captureNotice = "无法保存截图关联信息：" + error.localizedDescription }
+            await export(session, reviewData: liveReview, generate: generateMaterials && interruption == nil)
         } catch {
             cleanupCapture(); phase = .idle
             message = "保存未完成，已保留录音缓存。"; errorMessage = error.localizedDescription
@@ -446,7 +523,7 @@ final class RecorderModel: ObservableObject {
     }
 
     func recover(_ candidate: RecoverableSession) async {
-        guard phase == .idle else { return }
+        guard phase == .idle, transcription?.isRunning != true, !materials.isGenerating else { return }
         playback.pause()
         do {
             let session = try RecordingSession(recovering: candidate)
@@ -455,18 +532,25 @@ final class RecorderModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    private func export(_ session: RecordingSession) async {
+    private func export(_ session: RecordingSession, reviewData: ReviewRecord? = nil, generate: Bool = false) async {
         phase = .saving; progress = 0; message = "正在生成完整音频，请稍候…"
         do {
             let model = self
             let url = try await Task.detached(priority: .userInitiated) {
                 try session.export { value in Task { @MainActor in model.progress = value } }
             }.value
+            let metadata = reviewData ?? (try? JSONDecoder().decode(ReviewRecord.self, from: Data(contentsOf: session.directory.appendingPathComponent("review.json"))))
+            if let metadata { review.saveNew(metadata, audio: url) }
             lastFile = url
             if let interruption = session.info.interruption { message = "已保存中断前的内容。\n\(interruption)" }
             else if !(session.info.notices ?? []).isEmpty { message = "录音已保存；暂停、切换等提示可在列表中查看。" }
             else { message = "录音已保存，可在列表中选择播放。" }
             errorMessage = nil; refreshLibrary(select: url)
+            if generate, let metadata, !metadata.folders.isEmpty,
+               UserDefaults.standard.object(forKey: "autoGenerateMeetingMaterials") as? Bool ?? true,
+               let transcription {
+                Task { await materials.generate(audio: url, folders: metadata.folders, meetingStart: metadata.began, transcription: transcription) }
+            }
         } catch {
             message = "导出失败，录音缓存已保留。可选择其他保存位置后重试。"
             errorMessage = error.localizedDescription
