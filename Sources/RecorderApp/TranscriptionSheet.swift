@@ -5,6 +5,7 @@ struct TranscriptionPanel: View {
     @ObservedObject var recorder: RecorderModel
     @ObservedObject var transcription: TranscriptionModel
     @ObservedObject var review: ReviewStore
+    @ObservedObject var materials: MeetingMaterialsModel
     @State private var tab = 0
     @State private var query = ""
     @State private var cursor = 0
@@ -22,7 +23,7 @@ struct TranscriptionPanel: View {
             if let audio = review.audio {
                 HStack {
                     Text(selected.map { $0.title.hasPrefix("录音_") ? dateTitle($0.createdAt) : $0.title } ?? audio.deletingPathExtension().lastPathComponent)
-                        .font(.title3.bold()).lineLimit(1).minimumScaleFactor(0.8)
+                        .font(.system(size: 19, weight: .semibold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.8)
                     Spacer()
                     actions(audio)
                 }
@@ -61,14 +62,14 @@ struct TranscriptionPanel: View {
                 } else if tab == 1 {
                     marks
                 } else if lines.isEmpty {
-                    ContentUnavailableView { Label(transcription.isRunning ? "正在转写" : (transcription.transcript == nil ? "暂无转写" : "未检测到语音"), systemImage: "text.alignleft") } description: {
+                    ContentUnavailableView { Label(materials.queue.current?.audio == audio.standardizedFileURL ? "正在后台整理" : transcription.isRunning ? "正在转写" : (transcription.transcript == nil ? "暂无转写" : "未检测到语音"), systemImage: "text.alignleft") } description: {
                         if !transcription.engineAvailable { Text("首次使用需下载约 2.2 GB 的转写环境和模型，完成后可离线转写。") }
                     } actions: {
-                        if !transcription.isRunning {
+                        if !transcription.isRunning && !materials.isGenerating {
                             Button(transcription.engineAvailable ? "开始转写" : "下载转写模型") {
                                 if transcription.engineAvailable { transcription.start(audio: audio, recorderBusy: recorder.busy) }
                                 else { transcription.downloadEngine() }
-                            }.buttonStyle(.borderedProminent).disabled(recorder.busy || transcription.installingEngine)
+                            }.buttonStyle(.borderedProminent).disabled(recorder.busy || materials.isGenerating || transcription.installingEngine)
                         }
                     }
                 } else {
@@ -78,7 +79,7 @@ struct TranscriptionPanel: View {
                 ContentUnavailableView(recorder.busy ? "正在录音" : "选择一段录音", systemImage: "waveform", description: Text("录音保存后可在这里转写和回听。"))
             }
         }
-        .padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(19).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: review.audio, initial: true) { _, _ in tab = 0; query = ""; reload() }
         .onChange(of: transcription.revision) { _, _ in reload() }
 
@@ -106,12 +107,12 @@ struct TranscriptionPanel: View {
         }
         if !current.isEmpty { groups.append(current) }
         if groups.isEmpty {
-            groups = doc.text.split(separator: "\n").map { [TranscriptSentence(start_ms: -1, end_ms: -1, text: String($0), speaker: nil)] }
+            groups = doc.text.split(separator: "\n").map { [TranscriptSentence(start_ms: -1, end_ms: -1, text: String($0))] }
         }
         origins = groups
         lines = groups.map { group in
             TranscriptSentence(start_ms: group[0].start_ms, end_ms: group.last!.end_ms,
-                               text: group.map(\.text).joined(), speaker: nil)
+                               text: group.map(\.text).joined())
         }
         active = activeRow(recorder.playback.position)
         find()
@@ -139,15 +140,15 @@ struct TranscriptionPanel: View {
             Button("复制文字") { transcription.copyText() }.disabled(lines.isEmpty)
             Button("导出 TXT…") { transcription.exportText() }.disabled(lines.isEmpty)
             Button("导出 JSON…") { transcription.exportJSON() }.disabled(lines.isEmpty)
-            Button("转写并导出到桌面") {
-                Task { await recorder.materials.generate(audio: audio, folders: review.value.folders, meetingStart: review.value.began, transcription: transcription) }
-            }.disabled(recorder.busy || transcription.isRunning || recorder.materials.isGenerating)
+            Button("转写并导出素材") {
+                materials.enqueue(audio: audio, folders: review.value.folders, meetingStart: review.value.began, transcription: transcription)
+            }.disabled(recorder.busy || transcription.isRunning || materials.isGenerating)
             Divider()
             if !transcription.engineAvailable {
                 Button("下载转写模型") { transcription.downloadEngine() }.disabled(transcription.installingEngine)
             }
             Button("重新转写") { transcription.start(audio: audio, recorderBusy: recorder.busy) }
-                .disabled(recorder.busy || transcription.isRunning || !transcription.engineAvailable)
+                .disabled(recorder.busy || transcription.isRunning || materials.isGenerating || !transcription.engineAvailable)
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([audio]) }
         } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
     }
@@ -254,6 +255,6 @@ struct TranscriptionPanel: View {
                     .buttonStyle(.plain).disabled(transcription.sourceChanged)
             }
         }.padding(.vertical, 5).padding(.horizontal, 6)
-        .background(active == i ? Color.accentColor.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .background(active == i ? Color.blue.opacity(0.075) : .clear, in: RoundedRectangle(cornerRadius: 10))
     }
 }

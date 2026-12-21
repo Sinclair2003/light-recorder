@@ -4,12 +4,17 @@ import Foundation
 import RecorderCore
 
 /// 会议截图状态模型：窗口选择、监测控制、会话与截图浏览、系统生命周期收尾。
-/// 与录音完全独立，不读取也不修改 RecorderModel 的状态。
+/// 重连时延续录音的截图目录关联。
 @MainActor
 final class MeetingCaptureModel: ObservableObject {
     @Published private(set) var windows: [MeetingCaptureWindow] = []
     var explicitWindow = false
     @Published var selectedWindowID: CGWindowID?
+    private var target: MeetingCaptureWindow?
+    private var watchdog: Task<Void, Never>?
+    private var recovery: Task<Void, Never>?
+    private(set) var intent = UUID()
+    @Published private(set) var reconnecting = false
     @Published private(set) var isMonitoring = false
     @Published private(set) var isBusy = false
     @Published private(set) var statusText = "选择要监测的窗口，开始后会在画面变化时自动保存截图。"
@@ -90,7 +95,9 @@ final class MeetingCaptureModel: ObservableObject {
 
     init(root: URL? = nil) {
         let defaults = UserDefaults.standard
-        let rootURL = (root ?? MeetingCaptureEngine.defaultRoot()).standardizedFileURL
+        // 优先级：调用方显式指定 > 用户配置目录 > 默认 ~/Pictures/轻录截图。更改目录需重启应用生效。
+        let configured = SettingsStore.shared.settings.screenshots.storageDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let rootURL = (root ?? configured ?? MeetingCaptureEngine.defaultRoot()).standardizedFileURL
         autoCapture = defaults.object(forKey: "meetingAutoCapture") as? Bool ?? true
         let threshold = defaults.object(forKey: "meetingChangeThreshold") as? Double ?? 0.06
         changeThreshold = min(max(threshold, 0.02), 0.20)
@@ -112,6 +119,8 @@ final class MeetingCaptureModel: ObservableObject {
     }
 
     deinit {
+        watchdog?.cancel()
+        recovery?.cancel()
         for token in observers { NotificationCenter.default.removeObserver(token) }
         for token in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
         for token in distributedObservers { DistributedNotificationCenter.default().removeObserver(token) }
@@ -146,16 +155,79 @@ final class MeetingCaptureModel: ObservableObject {
     /// 一键会议记录用：刷新窗口后探测腾讯会议候选窗口，选择真正有画面的最大窗口。
     func chooseBestMeetingWindow() async -> MeetingCaptureWindow? {
         await refreshWindows()
-        let candidates = windows.filter(\.isTencentMeeting)
-        for candidate in candidates {
-            if await engine.probeVisibleContent(windowID: candidate.windowID) {
-                selectedWindowID = candidate.windowID
+        guard !permissionDenied, errorMessage == nil else { return nil }
+        for candidate in MeetingCaptureWindow.candidates(windows) {
+            if await engine.probeVisibleContent(windowID: candidate.id) {
+                selectedWindowID = candidate.id
                 return candidate
             }
         }
-        let fallback = candidates.first
-        if let fallback { selectedWindowID = fallback.windowID }
-        return fallback
+        return nil
+    }
+
+    func cancelRecovery() {
+        intent = UUID()
+        recovery?.cancel()
+        recovery = nil
+        reconnecting = false
+        watchdog?.cancel()
+        watchdog = nil
+        target = nil
+    }
+
+    // 静止的幻灯片不代表断流。连续两次查不到可见目标才重选。
+    private func watch(_ window: MeetingCaptureWindow?) {
+        watchdog?.cancel()
+        target = window
+        guard let window, window.isTencentMeeting else { return }
+        watchdog = Task { [weak self] in
+            var misses = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                guard let self, self.isMonitoring else { return }
+                guard self.autoCapture, !self.isBusy,
+                      let list = try? await MeetingCaptureEngine.shareableWindows(),
+                      !Task.isCancelled, self.isMonitoring, !self.isBusy else { continue }
+                let visible = list.contains { $0.isTencentMeeting && $0.id == window.id && $0.isOnScreen }
+                misses = visible ? 0 : misses + 1
+                if misses >= 2 {
+                    await self.stopMonitoring(reason: .windowNotVisible)
+                    return
+                }
+            }
+        }
+    }
+
+    func awaitMeeting(previous: MeetingCaptureWindow? = nil) {
+        guard !reconnecting, !isMonitoring else { return }
+        reconnecting = true
+        recovery = Task { [weak self] in
+            var delay = 1
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                guard let self, self.reconnecting, !self.isMonitoring else { return }
+                guard self.autoCapture, !self.isBusy, self.recorder?.paused != true else { continue }
+                if self.permissionDenied { self.cancelRecovery(); return }
+                delay = min(5, delay * 2)
+                guard let list = try? await MeetingCaptureEngine.shareableWindows() else { continue }
+                for candidate in MeetingCaptureWindow.candidates(list, previous: previous) {
+                    guard !Task.isCancelled, self.autoCapture, !self.isBusy else { break }
+                    guard await self.engine.probeVisibleContent(windowID: candidate.id) else { continue }
+                    guard !Task.isCancelled, self.autoCapture, !self.isBusy, !self.isMonitoring,
+                          self.recorder?.paused != true else { break }
+                    self.windows = list
+                    self.selectedWindowID = candidate.id
+                    await self.startMonitoring(retrying: true)
+                    guard !Task.isCancelled else { return }
+                    if self.isMonitoring {
+                        self.reconnecting = false
+                        self.recovery = nil
+                        return
+                    }
+                    break
+                }
+            }
+        }
     }
 
     /// 参数一变就推给引擎，监测中也可立即生效。
@@ -167,8 +239,11 @@ final class MeetingCaptureModel: ObservableObject {
                                                      duplicateDistance: Int(duplicateDistance.rounded())))
     }
 
-    func startMonitoring() async {
+    func startMonitoring(retrying: Bool = false) async {
         guard !isBusy, !isMonitoring else { return }
+        if !retrying { cancelRecovery() }
+        let token = intent
+        let chosen = selectedWindow
         guard let windowID = selectedWindowID else {
             statusText = "请先选择一个要监测的窗口。"
             errorMessage = "请先选择一个要监测的窗口。"
@@ -182,8 +257,13 @@ final class MeetingCaptureModel: ObservableObject {
                                               duplicateDistance: Int(duplicateDistance.rounded()))
         do {
             try await engine.start(windowID: windowID, settings: settings)
+            guard token == intent, !Task.isCancelled, autoCapture, recorder?.paused != true else {
+                await engine.stop()
+                return
+            }
             engine.setAutoCaptureEnabled(autoCapture)
             isMonitoring = true
+            watch(chosen)
             currentSessionDirectory = engine.currentSessionDirectory
             lastCapturedAt = nil
             refreshSessions()
@@ -195,6 +275,7 @@ final class MeetingCaptureModel: ObservableObject {
             // 开始监测时先保存当前画面，避免首屏静止时用户以为没有截图。
             do {
                 let initial = try await engine.captureNow(windowID: windowID)
+                guard token == intent, isMonitoring else { return }
                 lastCapturedAt = initial.capturedAt
                 screenshots.removeAll { $0.id == initial.id }
                 screenshots.insert(initial, at: 0)
@@ -206,10 +287,14 @@ final class MeetingCaptureModel: ObservableObject {
             isMonitoring = false
             currentSessionDirectory = engine.currentSessionDirectory
             report(error)
+            if token == intent, !permissionDenied, let chosen, chosen.isTencentMeeting, autoCapture {
+                awaitMeeting(previous: chosen)
+            }
         }
     }
 
     func stopMonitoring(reason: MeetingCaptureStopReason = .userRequested) async {
+        if !reason.shouldReconnect { cancelRecovery() }
         guard isMonitoring || engine.currentSessionDirectory != nil else { return }
         isBusy = true
         defer { isBusy = false }
@@ -251,6 +336,7 @@ final class MeetingCaptureModel: ObservableObject {
 
     /// 供 AppDelegate 退出前调用：结束仍在进行或尚未收尾的会话。
     func prepareForTermination() async {
+        cancelRecovery()
         guard isMonitoring || engine.currentSessionDirectory != nil else { return }
         await engine.stop(reason: .userRequested)
         isMonitoring = false
@@ -353,7 +439,13 @@ final class MeetingCaptureModel: ObservableObject {
         case .failed(let message):
             statusText = "截图失败，监测仍在继续：\(message)"
         case .stopped(let reason):
+            guard engine.currentWindowID == nil else { return }
+            watchdog?.cancel()
             isMonitoring = false
+            if reason.shouldReconnect, let target, target.isTencentMeeting,
+               autoCapture || (recorder?.hasSession == true && recorder?.pairScreens == true) {
+                awaitMeeting(previous: target)
+            }
             currentSessionDirectory = engine.currentSessionDirectory
             statusText = reason.message
             refreshSessions()
@@ -374,9 +466,9 @@ final class MeetingCaptureModel: ObservableObject {
     }
 
     private func screenParametersChanged() async {
-        let previous = selectedWindowID
+        let previous = engine.currentWindowID
         await refreshWindows()
-        guard isMonitoring, let previous else { return }
+        guard isMonitoring, let previous, previous == engine.currentWindowID else { return }
         if !windows.contains(where: { $0.windowID == previous }) {
             await stopMonitoring(reason: .displayDisconnected)
         }
@@ -391,8 +483,7 @@ final class MeetingCaptureModel: ObservableObject {
     }
 
     private func defaultWindow(in list: [MeetingCaptureWindow]) -> MeetingCaptureWindow? {
-        // 核心已按“腾讯会议优先、大窗口优先”排序，首项就是最可能的会议内容窗口。
-        list.first { $0.isTencentMeeting }
+        MeetingCaptureWindow.candidates(list).first
             ?? list.first { $0.isOnScreen }
             ?? list.first
     }

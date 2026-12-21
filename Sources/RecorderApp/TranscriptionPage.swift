@@ -7,6 +7,8 @@ struct RecordingLibraryView: View {
     @ObservedObject var recorder: RecorderModel
     @ObservedObject var playback: PlaybackController
     @ObservedObject var transcription: TranscriptionModel
+    @ObservedObject var materials: MeetingMaterialsModel
+    let live: Bool
     @State private var pending: RecordingEntry?
     @State private var query = ""
     @State private var hits = Set<URL>()
@@ -35,11 +37,11 @@ struct RecordingLibraryView: View {
                                 [item.duration.map(audioTimeText) ?? "时长未知",item.modeTitle,item.interruption == nil ? nil : "中断"].compactMap{$0}.joined(separator:" · "))
                             .contextMenu {
                                 Button("在 Finder 中显示") { recorder.reveal(item) }
-                                Button("移到废纸篓", role: .destructive) { pending = item }.disabled(blocked)
+                                Button("移到废纸篓", role: .destructive) { pending = item }.disabled(blocked || materials.isGenerating)
                             }
                         }
                     }
-                    if recorder.recordings.isEmpty && recorder.imported.isEmpty { Text("暂无录音").foregroundStyle(.secondary).padding() }
+                    if recorder.recordings.isEmpty && recorder.imported.isEmpty { VStack(spacing: 16) { MilkFrogBadge(size: 78); Text("暂无录音").foregroundStyle(.secondary) }.padding(.top, 48) }
                 }
             }
         }.padding(12)
@@ -59,10 +61,10 @@ struct RecordingLibraryView: View {
         } message: { item in Text("“\(item.title)”将移到废纸篓，截图、笔记和转写文字会保留。") }
     }
 
-    private var blocked: Bool { recorder.busy || recorder.deletingRecording || transcription.isRunning || recorder.materials.isGenerating }
+    private var blocked: Bool { live || recorder.deletingRecording || transcription.isRunning }
 
     private func row(_ url: URL, _ title: String, _ details: String) -> some View {
-        let selected = url == playback.url
+        let selected = !live && url == playback.url
         return Button {
             if !selected { _ = playback.load(url) }
         } label: {
@@ -73,8 +75,8 @@ struct RecordingLibraryView: View {
                     Spacer()
                     if selected { Image(systemName: "waveform") }
                 }.foregroundStyle(selected ? Color.accentColor : .secondary)
-            }.padding(9).frame(maxWidth: .infinity, alignment: .leading)
-                .background(selected ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 9))
+            }.padding(11).frame(maxWidth: .infinity, alignment: .leading)
+                .background(selected ? Color(nsColor: .textBackgroundColor).opacity(0.8) : .clear, in: RoundedRectangle(cornerRadius: 13))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(blocked && !selected).help(url.path)
     }

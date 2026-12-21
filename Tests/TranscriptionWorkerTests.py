@@ -42,13 +42,13 @@ class WorkerTests(unittest.TestCase):
             f.writeframes(b'\0\0' * (16000 * 6 + 16))
         stat = self.audio.stat()
         self.fingerprint = (stat.st_size, stat.st_mtime_ns)
-        self.paths = {'asr': 'a', 'vad': 'v', 'punc': 'p', 'speaker': 's'}
+        self.paths = {'asr': 'a', 'vad': 'v', 'punc': 'p'}
     def tearDown(self): self.temp.cleanup()
-    def run_pass(self, model, diarize=False):
+    def run_pass(self, model):
         fake_sf = types.SimpleNamespace(SoundFile=FakeSoundFile, write=fake_write)
         fake_fun = types.SimpleNamespace(AutoModel=lambda **_: model)
         with mock.patch.dict(sys.modules, {'soundfile': fake_sf, 'funasr': fake_fun}):
-            return worker.transcribe_pass(self.audio, self.pcm, self.root, self.paths, 3, diarize, self.fingerprint)
+            return worker.transcribe_pass(self.audio, self.pcm, self.root, self.paths, 3, self.fingerprint)
     def test_merge_short_tail(self):
         self.assertEqual(worker.chunk_count(16000 * 6 + 16, 16000, 3), 2)
         self.assertEqual(worker.chunk_count(16000 * 12, 16000, 3), 4)
@@ -86,12 +86,14 @@ class WorkerTests(unittest.TestCase):
                 return [{'text': '文字'}]
         with self.assertRaisesRegex(RuntimeError, '源音频'): self.run_pass(Model())
         self.assertFalse((self.root / 'baseline.json').exists())
-    def test_speaker_labels_are_scoped_to_each_chunk(self):
+    def test_full_text_ignores_speaker_labels(self):
         class Model:
             def generate(self, **_):
                 return [{'text': '文字', 'sentence_info': [{'text': '文字', 'start': 0, 'end': 900, 'spk': 0}]}]
-        result = self.run_pass(Model(), diarize=True)
-        self.assertEqual([s['speaker'] for s in result['sentences']], ['片段1·说话人1', '片段2·说话人1'])
+        result = self.run_pass(Model())
+        self.assertFalse(result['speaker_labels'])
+        self.assertEqual(result['text'].splitlines(), ['文字', '文字'])
+        self.assertTrue(all('speaker' not in item for item in result['sentences']))
         self.assertEqual(self.audio.read_bytes(), self.before)
     def test_truly_silent_pcm_finishes_without_inference(self):
         class SilentBlock(bytes):
@@ -103,7 +105,7 @@ class WorkerTests(unittest.TestCase):
         fake_sf = types.SimpleNamespace(SoundFile=SilentFile, write=fake_write)
         fake_fun = types.SimpleNamespace(AutoModel=lambda **_: Model())
         with mock.patch.dict(sys.modules, {'soundfile': fake_sf, 'funasr': fake_fun}):
-            result = worker.transcribe_pass(self.audio, self.pcm, self.root, self.paths, 3, False, self.fingerprint)
+            result = worker.transcribe_pass(self.audio, self.pcm, self.root, self.paths, 3, self.fingerprint)
         self.assertTrue(result['complete'])
         self.assertEqual(result['text'].strip(), '')
         self.assertEqual(self.audio.read_bytes(), self.before)
@@ -121,7 +123,7 @@ class WorkerTests(unittest.TestCase):
             model = engine / '.cache/modelscope/models' / name / 'snapshots/master'
             model.mkdir(parents=True)
             (model / 'config.yaml').write_text('fixture')
-            (model / ('campplus_cn_common.bin' if kind == 'speaker' else 'model.pt')).write_text('fixture')
+            (model / 'model.pt').write_text('fixture')
             (model / 'sample.wav').write_bytes(b'not for distribution')
         standalone = self.root / 'python'
         (standalone / 'bin').mkdir(parents=True)
@@ -136,16 +138,12 @@ class WorkerTests(unittest.TestCase):
                    '--module-audit', str(audit), '--output', str(output), '--jobs', '2']
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
         self.assertTrue((output / 'python/lib/python3.11/site-packages/funasr/__init__.py').is_file())
-        self.assertTrue((output / '.cache/modelscope/models' / worker.MODEL_NAMES['speaker'] / 'snapshots/master/campplus_cn_common.bin').is_file())
+        self.assertTrue((output / '.cache/modelscope/models' / worker.MODEL_NAMES['vad'] / 'snapshots/master/model.pt').is_file())
         self.assertFalse(list(output.rglob('*.wav')))
         self.assertNotEqual(subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode, 0)
 
-    def test_speaker_pass_without_labels_does_not_claim_success(self):
-        class Model:
-            def generate(self, **_): return [{'text': '文字', 'sentence_info': [{'text': '文字', 'start': 0, 'end': 900}]}]
-        with self.assertRaisesRegex(RuntimeError, '没有返回可用标签'):
-            self.run_pass(Model(), diarize=True)
-        self.assertFalse((self.root / 'speaker.json').exists())
+    def test_only_transcription_models_are_required(self):
+        self.assertEqual(set(worker.MODEL_NAMES), {'asr', 'vad', 'punc'})
 
 if __name__ == '__main__':
     unittest.main()

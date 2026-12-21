@@ -15,6 +15,7 @@ cp .build/release/SimpleRecorder "$app/Contents/MacOS/SimpleRecorder.new"
 mv -f "$app/Contents/MacOS/SimpleRecorder.new" "$app/Contents/MacOS/SimpleRecorder"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/LightRecorder.icns "$app/Contents/Resources/LightRecorder.icns"
+cp Resources/MilkFrog.png "$app/Contents/Resources/MilkFrog.png"
 cp Resources/AppIcon.png "$app/Contents/Resources/AppIcon.png"
 cp Resources/TranscribeWorker.py "$app/Contents/Resources/TranscribeWorker.py"
 if [[ -n "${LIGHTRECORDER_FUNASR_ENGINE:-}" ]]; then

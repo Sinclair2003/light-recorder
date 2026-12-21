@@ -10,7 +10,6 @@ struct TranscriptSentence: Decodable {
     let start_ms: Int
     let end_ms: Int
     let text: String
-    let speaker: String?
 }
 
 struct TranscriptDocument: Decodable {
@@ -21,7 +20,6 @@ struct TranscriptDocument: Decodable {
     let completed_chunks: Int
     let total_chunks: Int
     let complete: Bool
-    let speaker_labels: Bool
     let text: String
     let sentences: [TranscriptSentence]
 }
@@ -42,7 +40,6 @@ final class TranscriptionModel: ObservableObject {
     }
     @Published private(set) var resultURL: URL?
     @Published private(set) var sourceChanged = false
-    @Published var useSpeakerLabels = false
     @Published private(set) var engineRoot: URL?
     @Published private(set) var installingEngine = false
     @Published private(set) var installStatus = ""
@@ -71,42 +68,43 @@ final class TranscriptionModel: ObservableObject {
     private var activeRunID: UUID?
     private let defaultsKey = "transcriptionEngineRoot"
     private let fileManager = FileManager.default
-    private let storageRoot: URL
+    private let defaultStorageRoot: URL
     nonisolated private static let modelNames = [
         "iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
         "iic--speech_fsmn_vad_zh-cn-16k-common-pytorch",
         "iic--punc_ct-transformer_cn-en-common-vocab471067-large",
-        "iic--speech_campplus_sv_zh-cn_16k-common"
     ]
 
-    init() {
+    private static var legacyEngine: URL {
+        EngineInstaller.root.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("v0.6.1/FunASREngine", isDirectory: true)
+    }
+
+    private let storage: TranscriptionSettings?
+    init(storage: TranscriptionSettings? = nil) {
+        self.storage = storage
         let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        storageRoot = applicationSupport.appendingPathComponent("LightRecorder/Transcriptions", isDirectory: true)
+        defaultStorageRoot = applicationSupport.appendingPathComponent("LightRecorder/Transcriptions", isDirectory: true)
         if let configured = UserDefaults.standard.string(forKey: defaultsKey),
-           Self.engineIsValid(URL(fileURLWithPath: configured, isDirectory: true), speaker: false) {
+           Self.engineIsValid(URL(fileURLWithPath: configured, isDirectory: true)) {
             engineRoot = URL(fileURLWithPath: configured, isDirectory: true)
-        } else if Self.engineIsValid(EngineInstaller.root, speaker: false) {
+        } else if Self.engineIsValid(EngineInstaller.root) {
             engineRoot = EngineInstaller.root
+        } else if Self.engineIsValid(Self.legacyEngine) {
+            engineRoot = Self.legacyEngine
         } else if let bundled = Bundle.main.resourceURL?.appendingPathComponent("FunASREngine", isDirectory: true),
-                  Self.engineIsValid(bundled, speaker: false) {
+                  Self.engineIsValid(bundled) {
             engineRoot = bundled
         }
     }
 
-    var engineAvailable: Bool { engineRoot.map { Self.engineIsValid($0, speaker: useSpeakerLabels) } ?? false }
+    var engineAvailable: Bool { engineRoot.map { Self.engineIsValid($0) } ?? false }
     var showingPreviousResult: Bool {
         guard isRunning, let resultURL, let jobDirectory else { return false }
         return resultURL.deletingLastPathComponent() != jobDirectory
     }
     var displayedText: String {
         guard let transcript else { return "" }
-        if transcript.speaker_labels, !transcript.sentences.isEmpty {
-            return transcript.sentences.map { item in
-                let time = audioTimeText(Double(item.start_ms) / 1000)
-                let who = item.speaker.map { " · \($0)" } ?? ""
-                return "[\(time)\(who)] \(item.text)"
-            }.joined(separator: "\n")
-        }
         return transcript.text
     }
 
@@ -122,7 +120,7 @@ final class TranscriptionModel: ObservableObject {
         panel.message = "选择包含 .venv 和 .cache/modelscope 的 FunASR 文件夹。"
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard Self.engineIsValid(url, speaker: false) else {
+        guard Self.engineIsValid(url) else {
             error = "这个文件夹没有完整的 FunASR 环境或中文模型。"
             return
         }
@@ -133,8 +131,8 @@ final class TranscriptionModel: ObservableObject {
 
     func start(audio: URL, recorderBusy: Bool) {
         guard !isRunning, !recorderBusy else { return }
-        guard let root = engineRoot, Self.engineIsValid(root, speaker: useSpeakerLabels) else {
-            error = useSpeakerLabels ? "找不到完整的 FunASR 环境或说话人模型，请先选择本地环境。" : "请先选择已安装的 FunASR 本地环境。"
+        guard let root = engineRoot, Self.engineIsValid(root) else {
+            error = "请先选择已安装的 FunASR 本地环境。"
             return
         }
         guard let worker = Bundle.main.url(forResource: "TranscribeWorker", withExtension: "py"),
@@ -145,13 +143,13 @@ final class TranscriptionModel: ObservableObject {
         do {
             let values = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { throw CocoaError(.fileReadInvalidFileName) }
-            let job = directory(for: source).appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let job = primaryStorageRoot().appendingPathComponent(ReviewRecord.key(source), isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
             try fileManager.createDirectory(at: job, withIntermediateDirectories: true)
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-            var arguments = ["-p", "(version 1) (allow default) (deny network*)", Self.python(in: root).path,
+            let arguments = ["-p", "(version 1) (allow default) (deny network*)", Self.python(in: root).path,
                              "-u", worker.path, "--audio", source.path, "--engine-root", root.path, "--job-dir", job.path]
-            if useSpeakerLabels { arguments.append("--speaker") }
             task.arguments = arguments
             var environment = ProcessInfo.processInfo.environment
             environment.removeValue(forKey: "PYTHONPATH")
@@ -246,13 +244,16 @@ final class TranscriptionModel: ObservableObject {
     }
 
     func hasSavedTranscript(for url: URL) -> Bool {
-        let root = directory(for: url)
-        let jobs = (try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-        return jobs.contains { job in
-            ["baseline.json", "baseline.partial.json", "speaker.json", "speaker.partial.json"].contains {
-                fileManager.fileExists(atPath: job.appendingPathComponent($0).path)
-            }
+        for root in storageRoots() {
+            let rootDirectory = root.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
+            let jobs = (try? fileManager.contentsOfDirectory(at: rootDirectory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+            if jobs.contains(where: { job in
+                ["baseline.json", "baseline.partial.json", "speaker.json", "speaker.partial.json"].contains {
+                    fileManager.fileExists(atPath: job.appendingPathComponent($0).path)
+                }
+            }) { return true }
         }
+        return false
     }
 
     private func consume(_ data: Data, runID: UUID) {
@@ -272,9 +273,8 @@ final class TranscriptionModel: ObservableObject {
             if kind == "error", let message = event["message"] as? String { pendingError = message }
             if kind == "progress", let complete = event["completed"] as? Int, let total = event["total"] as? Int {
                 completedChunks = complete; totalChunks = total
-                let phase = event["phase"] as? String == "speaker" ? "正在区分说话人" : "正在转写"
-                if !cancelling { status = "\(phase) · 已完成 \(complete)/\(total) 段" }
-                if let audio = runningAudio { loadLatest(for: audio, preferredJob: jobDirectory) }
+                if !cancelling { status = "正在转写 · 已完成 \(complete)/\(total) 段" }
+                if let audio = runningAudio, shownAudio == audio { loadLatest(for: audio, preferredJob: jobDirectory) }
             }
         }
         if outputBuffer.count > 262_144 { outputBuffer = Data(outputBuffer.suffix(65_536)) }
@@ -304,9 +304,6 @@ final class TranscriptionModel: ObservableObject {
             error = nil
         } else if wasCancelled || code == 130 {
             status = hasSavedWords ? "已停止转写，已完成的文字已保留" : "已停止转写"
-        } else if let job, fileManager.fileExists(atPath: job.appendingPathComponent("baseline.json").path) {
-            status = "普通转写已完成"
-            error = "说话人识别未完成，普通转写已保留。\(pendingError.map { " " + $0 } ?? "")"
         } else {
             status = "转写未完成，已有文字已保留"
             error = pendingError ?? "转写进程退出（\(code)），请检查模型环境后重试。"
@@ -314,18 +311,32 @@ final class TranscriptionModel: ObservableObject {
         let callback = terminationCallback; terminationCallback = nil; callback?()
     }
 
-    private func directory(for url: URL) -> URL {
-        storageRoot.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
+    /// 新任务写入的根目录：优先用户配置，未配置时用默认位置。
+    private func primaryStorageRoot() -> URL {
+        if let configured = (storage ?? SettingsStore.shared.settings.transcription).storageDirectory {
+            return URL(fileURLWithPath: configured, isDirectory: true)
+        }
+        return defaultStorageRoot
+    }
+
+    /// 查找结果时搜索所有根目录：配置目录 + 默认目录，换目录后旧结果仍可回看。
+    private func storageRoots() -> [URL] {
+        var roots: [URL] = []
+        if let configured = (storage ?? SettingsStore.shared.settings.transcription).storageDirectory {
+            roots.append(URL(fileURLWithPath: configured, isDirectory: true))
+        }
+        roots.append(defaultStorageRoot)
+        var seen: Set<String> = []
+        return roots.filter { seen.insert($0.standardizedFileURL.path).inserted }
     }
 
     func searchLibrary(_ key: String, urls: [URL]) async -> Set<URL> {
-        let base = storageRoot
+        let bases = storageRoots()
         let task = Task.detached(priority: .utility) {
             var matches = Set<URL>()
             for url in urls {
                 if Task.isCancelled { break }
-                let root = base.appendingPathComponent(ReviewRecord.key(url), isDirectory: true)
-                if let (_, document) = Self.latest(url, root: root, preferredJob: nil),
+                if let (_, document) = Self.latest(url, roots: bases, preferredJob: nil),
                    document.text.localizedCaseInsensitiveContains(key) { matches.insert(url) }
             }
             return matches
@@ -333,13 +344,23 @@ final class TranscriptionModel: ObservableObject {
         return await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
     }
 
-    nonisolated private static func latest(_ url: URL, root: URL, preferredJob: URL?) -> (URL, TranscriptDocument)? {
+    nonisolated private static func latest(_ url: URL, roots: [URL], preferredJob: URL?) -> (URL, TranscriptDocument)? {
         let fileManager = FileManager.default
-        let jobs = ((try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? [])
-            .sorted { ((try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) > ((try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast) }
+        let key = ReviewRecord.key(url)
+        var jobs: [URL] = []
+        for base in roots {
+            let root = base.appendingPathComponent(key, isDirectory: true)
+            if let entries = try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles) {
+                jobs.append(contentsOf: entries)
+            }
+        }
+        func created(_ job: URL) -> Date {
+            (try? job.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        }
+        jobs.sort { created($0) > created($1) }
         let ordered = (preferredJob.map { [$0] } ?? []) + jobs.filter { $0 != preferredJob }
         for job in ordered {
-            for name in ["speaker.json", "baseline.json", "speaker.partial.json", "baseline.partial.json"] {
+            for name in ["baseline.json", "speaker.json", "baseline.partial.json", "speaker.partial.json"] {
                 let candidate = job.appendingPathComponent(name)
                 if let data = try? Data(contentsOf: candidate), let document = try? JSONDecoder().decode(TranscriptDocument.self, from: data), document.audio_file == url.standardizedFileURL.path {
                     return (candidate, document)
@@ -350,7 +371,7 @@ final class TranscriptionModel: ObservableObject {
     }
 
     private func loadLatest(for url: URL, preferredJob: URL? = nil) {
-        if let (candidate, document) = Self.latest(url, root: directory(for: url), preferredJob: preferredJob) {
+        if let (candidate, document) = Self.latest(url, roots: storageRoots(), preferredJob: preferredJob) {
             let attributes = try? fileManager.attributesOfItem(atPath: url.path)
             let bytes = (attributes?[.size] as? NSNumber)?.int64Value
             let modified = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
@@ -367,13 +388,12 @@ final class TranscriptionModel: ObservableObject {
         let bundled = root.appendingPathComponent("python/bin/python3.11")
         return FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : root.appendingPathComponent(".venv/bin/python")
     }
-    nonisolated static func engineIsValid(_ root: URL, speaker: Bool) -> Bool {
+    nonisolated static func engineIsValid(_ root: URL) -> Bool {
         guard FileManager.default.isExecutableFile(atPath: python(in: root).path) else { return false }
         let models = root.appendingPathComponent(".cache/modelscope/models", isDirectory: true)
-        return (speaker ? modelNames : Array(modelNames.prefix(3))).allSatisfy { name in
+        return modelNames.allSatisfy { name in
             let path = models.appendingPathComponent(name + "/snapshots/master", isDirectory: true)
-            let weights = name.contains("campplus") ? "campplus_cn_common.bin" : "model.pt"
-            return FileManager.default.fileExists(atPath: path.appendingPathComponent(weights).path)
+            return FileManager.default.fileExists(atPath: path.appendingPathComponent("model.pt").path)
                 && FileManager.default.fileExists(atPath: path.appendingPathComponent("config.yaml").path)
         }
     }

@@ -24,6 +24,8 @@ for name, expected in assets.items():
     if digest.hexdigest() != expected:
         raise SystemExit(f'校验失败: {name}')
     with zipfile.ZipFile(args.assets_dir / name) as archive:
+        if any('iic--speech_campplus' in n or n.endswith('campplus_cn_common.bin') for n in archive.namelist()):
+            raise SystemExit(f'发现多余的说话人模型: {name}')
         if archive.testzip() is not None:
             raise SystemExit(f'压缩包损坏: {name}')
 with tempfile.TemporaryDirectory(prefix='light-recorder-check-') as temp:

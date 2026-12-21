@@ -30,7 +30,7 @@ worker = importlib.util.module_from_spec(worker_spec)
 worker_spec.loader.exec_module(worker)
 if not (python_source / 'bin/python3.11').is_file() or not site.is_dir() or not models.is_dir():
     raise SystemExit('Python distribution, FunASR packages or model cache is missing.')
-worker.model_paths(engine_source, diarize=True)
+worker.model_paths(engine_source)
 if not 1 <= args.jobs <= 32:
     raise SystemExit('--jobs must be between 1 and 32.')
 output.mkdir(parents=True)

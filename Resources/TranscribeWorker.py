@@ -17,7 +17,6 @@ MODEL_NAMES = {
     'asr': 'iic--speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch',
     'vad': 'iic--speech_fsmn_vad_zh-cn-16k-common-pytorch',
     'punc': 'iic--punc_ct-transformer_cn-en-common-vocab471067-large',
-    'speaker': 'iic--speech_campplus_sv_zh-cn_16k-common',
 }
 active_child = None
 
@@ -42,13 +41,12 @@ def atomic_json(path, value):
         os.fsync(f.fileno())
     os.replace(name, path)
 
-def model_paths(root, diarize):
+def model_paths(root):
     base = Path(root) / '.cache' / 'modelscope' / 'models'
-    keys = ('asr', 'vad', 'punc', 'speaker') if diarize else ('asr', 'vad', 'punc')
-    paths = {key: base / MODEL_NAMES[key] / 'snapshots' / 'master' for key in keys}
+    paths = {key: base / MODEL_NAMES[key] / 'snapshots' / 'master' for key in MODEL_NAMES}
     missing = [key for key, path in paths.items()
                if not (path / 'config.yaml').is_file()
-               or not (path / ('campplus_cn_common.bin' if key == 'speaker' else 'model.pt')).is_file()]
+               or not (path / 'model.pt').is_file()]
     if missing:
         raise RuntimeError('本地模型不完整：' + ', '.join(missing) + '。请检查转写环境。')
     return {key: str(value) for key, value in paths.items()}
@@ -57,8 +55,8 @@ def clock(ms):
     seconds = max(0, int(ms)) // 1000
     return f'{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}'
 
-def normalize_result(result, offset_ms, chunk_index, duration_ms, diarize):
-    """Convert chunk-local FunASR offsets to recording offsets without joining speaker identities."""
+def normalize_result(result, offset_ms, duration_ms):
+    """Convert chunk-local FunASR offsets to recording offsets."""
     result = result or {}
     text = str(result.get('text') or '').strip()
     sentences = []
@@ -68,10 +66,6 @@ def normalize_result(result, offset_ms, chunk_index, duration_ms, diarize):
         if start > duration_ms:
             continue
         item = {'start_ms': start, 'end_ms': end, 'text': str(sentence.get('text') or sentence.get('sentence') or '').strip()}
-        if diarize and sentence.get('spk') is not None:
-            spk = sentence['spk']
-            label = str(spk + 1) if isinstance(spk, int) else str(spk)
-            item['speaker'] = f'片段{chunk_index + 1}·说话人{label}'
         sentences.append(item)
     words = []
     for pair in result.get('timestamp') or result.get('timestamps') or []:
@@ -83,11 +77,11 @@ def normalize_result(result, offset_ms, chunk_index, duration_ms, diarize):
             words.append([start, end])
     return text, sentences, words
 
-def make_result(audio, fingerprint, duration, count, total, texts, sentences, words, diarize):
+def make_result(audio, fingerprint, duration, count, total, texts, sentences, words):
     return {'schema': 1, 'audio_file': str(audio), 'duration_seconds': duration,
             'source_size_bytes': fingerprint[0], 'source_mtime_ns': fingerprint[1],
             'completed_chunks': count, 'total_chunks': total, 'complete': count == total,
-            'model': 'FunASR Paraformer', 'language': 'zh', 'speaker_labels': diarize,
+            'model': 'FunASR Paraformer', 'language': 'zh', 'speaker_labels': False,
             'text': '\n'.join(texts), 'sentences': sentences, 'timestamps': words,
             'updated_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
@@ -123,17 +117,15 @@ def ensure_unchanged(audio, fingerprint):
     if (stat.st_size, stat.st_mtime_ns) != fingerprint:
         raise RuntimeError('源音频在转写期间发生变化，请确认文件保存完成后重试。')
 
-def transcribe_pass(audio, pcm, job, paths, chunk_seconds, diarize, fingerprint):
+def transcribe_pass(audio, pcm, job, paths, chunk_seconds, fingerprint):
     import soundfile as sf
     from funasr import AutoModel
-    emit('status', message='正在加载说话人模型…' if diarize else '正在加载本地模型…')
+    emit('status', message='正在加载本地模型…')
     config = {'model': paths['asr'], 'vad_model': paths['vad'], 'punc_model': paths['punc'],
               'device': 'cpu', 'ncpu': 2, 'disable_update': True, 'disable_pbar': True}
-    if diarize:
-        config['spk_model'] = paths['speaker']
     model = AutoModel(**config)
     texts, sentences, words = [], [], []
-    prefix = 'speaker' if diarize else 'baseline'
+    prefix = 'baseline'
     with sf.SoundFile(str(pcm)) as f:
         if f.samplerate != 16000 or f.channels != 1 or f.frames <= 0:
             raise RuntimeError('音频解码结果无效。')
@@ -155,13 +147,11 @@ def transcribe_pass(audio, pcm, job, paths, chunk_seconds, diarize, fingerprint)
                 chunk.unlink(missing_ok=True)
             result = output[0] if output else {}
             ensure_unchanged(audio, fingerprint)
-            text, additions, offsets = normalize_result(result, index * chunk_seconds * 1000, index, round(duration * 1000), diarize)
-            if diarize and text and not any(sentence.get('speaker') for sentence in additions):
-                raise RuntimeError('说话人识别没有返回可用标签，普通转写已保留。')
+            text, additions, offsets = normalize_result(result, index * chunk_seconds * 1000, round(duration * 1000))
             texts.append(text)
             sentences.extend(additions)
             words.extend(offsets)
-            current = make_result(audio, fingerprint, duration, index + 1, total, texts, sentences, words, diarize)
+            current = make_result(audio, fingerprint, duration, index + 1, total, texts, sentences, words)
             # A checkpoint is not the final result until the whole pass has committed.
             current['complete'] = False
             atomic_json(job / (prefix + '.partial.json'), current)
@@ -177,7 +167,6 @@ def main():
     parser.add_argument('--audio', required=True)
     parser.add_argument('--engine-root', required=True)
     parser.add_argument('--job-dir', required=True)
-    parser.add_argument('--speaker', action='store_true')
     parser.add_argument('--chunk-seconds', type=int, default=600)
     args = parser.parse_args()
     if not 1 <= args.chunk_seconds <= 600:
@@ -194,21 +183,17 @@ def main():
     pcm = job / 'decoded.wav'
     signal.signal(signal.SIGTERM, stop_handler)
     signal.signal(signal.SIGINT, stop_handler)
-    manifest = {'schema': 1, 'audio_file': str(audio), 'speaker_requested': args.speaker,
+    manifest = {'schema': 1, 'audio_file': str(audio), 'speaker_requested': False,
                 'status': 'preparing', 'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
     atomic_json(job / 'manifest.json', manifest)
     try:
-        paths = model_paths(args.engine_root, args.speaker)
+        paths = model_paths(args.engine_root)
         emit('status', message='正在准备音频…')
         run_conversion(audio, pcm)
         ensure_unchanged(audio, fingerprint)
         manifest['status'] = 'baseline'
         atomic_json(job / 'manifest.json', manifest)
-        baseline = transcribe_pass(audio, pcm, job, paths, args.chunk_seconds, False, fingerprint)
-        if args.speaker and baseline['text'].strip():
-            manifest['status'] = 'speaker'
-            atomic_json(job / 'manifest.json', manifest)
-            transcribe_pass(audio, pcm, job, paths, args.chunk_seconds, True, fingerprint)
+        baseline = transcribe_pass(audio, pcm, job, paths, args.chunk_seconds, fingerprint)
         manifest['status'] = 'complete'
         atomic_json(job / 'manifest.json', manifest)
         emit('done', empty=not bool(baseline['text'].strip()))

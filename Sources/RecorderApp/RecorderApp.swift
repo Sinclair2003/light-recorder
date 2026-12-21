@@ -72,6 +72,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if recorder?.materials.isGenerating == true ||
+            (recorder?.busy == true && transcription?.isRunning == true) {
+            let alert = NSAlert()
+            alert.messageText = "仍有后台任务"
+            alert.informativeText = "请等待转写和素材导出完成，或在主窗口停止转写后再退出。"
+            alert.runModal()
+            return .terminateCancel
+        }
         if let transcription, transcription.isRunning {
             let alert = NSAlert()
             alert.messageText = "转写正在进行"
@@ -145,7 +153,7 @@ struct MenuBarContent: View {
             Button("结束并保存") { Task { await recorder.stop() } }
                 .disabled((!recorder.recording && !recorder.paused) || recorder.changingControls)
         } else {
-            Button("开始录音") { Task { await recorder.start() } }.disabled(recorder.busy || recorder.deletingRecording || transcription.isRunning)
+            Button("开始录音") { Task { await recorder.start() } }.disabled(recorder.busy || recorder.deletingRecording || recorder.preparingScreens || meetingCapture.isBusy)
         }
         Picker("录音来源", selection: Binding(get: { recorder.mode }, set: { value in Task { await recorder.changeMode(value) } })) {
             ForEach(CaptureMode.allCases) { mode in Text(mode.title).tag(mode) }

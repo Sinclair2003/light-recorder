@@ -45,7 +45,10 @@ struct MeetingCapturePage: View {
                                 .task { await model.refreshWindows() }
                         }
                 }
-                if let error = model.errorMessage ?? recorder.captureNotice {
+                if model.reconnecting {
+                    Text(recorder.paused ? "截图重连已暂停" : "正在寻找腾讯会议画面，找到后自动恢复截图…")
+                        .font(.caption).foregroundStyle(.orange)
+                } else if let error = model.errorMessage ?? recorder.captureNotice {
                     Text(error).font(.caption).foregroundStyle(.orange).lineLimit(3)
                 } else if model.isMonitoring || recorder.preparingScreens {
                     Text(recorder.preparingScreens ? "正在寻找目标窗口…" : (model.autoCapture ? "自动截图中 · " : "自动截图已暂停 · ") + (model.selectedWindow?.title ?? ""))
@@ -139,9 +142,9 @@ struct MeetingCapturePage: View {
                     Task { await recorder.setScreens(true) }
                 }.disabled(model.isBusy || recorder.paused)
             }
-            Button(model.isMonitoring ? "停止监测" : "开始监测") {
+            Button(model.reconnecting ? "取消重连" : (model.isMonitoring ? "停止监测" : "开始监测")) {
                 Task {
-                    if model.isMonitoring {
+                    if model.isMonitoring || model.reconnecting {
                         await model.stopMonitoring()
                         if recorder.hasSession { await recorder.setScreens(false) }
                     } else {
@@ -152,7 +155,7 @@ struct MeetingCapturePage: View {
                         } else { await model.startMonitoring() }
                     }
                 }
-            }.disabled(model.isBusy || recorder.paused || (!model.isMonitoring && model.selectedWindowID == nil))
+            }.disabled(model.isBusy || recorder.paused || (!model.isMonitoring && !model.reconnecting && model.selectedWindowID == nil))
 
             DisclosureGroup("高级", isExpanded: $showingAdvanced) {
                 VStack(alignment: .leading, spacing: 10) {

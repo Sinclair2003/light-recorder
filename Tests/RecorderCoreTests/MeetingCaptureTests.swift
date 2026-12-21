@@ -5,6 +5,31 @@ import RecorderCore
 // 会议截图核心的纯离线单元测试：帧差判定、设置边界、会话扫描、截图排序、废纸篓安全。
 // 不启动屏幕/音频采集，只操作自建 UUID 临时目录中的 fixture。
 final class MeetingCaptureTests: CheckSuite {
+    func testMeetingRecovery() {
+        func window(_ id: CGWindowID, _ title: String, _ width: CGFloat = 1160,
+                    visible: Bool = true, bundle: String = "com.tencent.meeting") -> MeetingCaptureWindow {
+            MeetingCaptureWindow(windowID: id, title: title, appName: "腾讯会议", bundleID: bundle,
+                                 frame: CGRect(x: 0, y: 0, width: width, height: 746), isOnScreen: visible)
+        }
+        let original = window(2543, "未命名窗口")
+        let other = window(3001, "共享屏幕", 1800)
+        let invalid = [window(2534, "腾讯会议"), window(2537, "TencentMeeting", 1280),
+                       window(22, "腾讯会议窗口", 360), window(23, "共享屏幕", bundle: "other"),
+                       window(2543, "未命名窗口", visible: false)]
+        expectEqual(MeetingCaptureWindow.candidates(invalid, previous: original), [])
+        expectEqual(MeetingCaptureWindow.candidates(invalid + [original]), [original])
+        expectEqual(MeetingCaptureWindow.candidates([other, original], previous: original).first, original)
+        let replacement = window(3000, "未命名窗口")
+        expectEqual(MeetingCaptureWindow.candidates(invalid + [other, replacement], previous: original),
+                    [replacement, other])
+        for reason: MeetingCaptureStopReason in [.windowClosed, .streamInterrupted, .windowNotVisible, .displayDisconnected] {
+            expectEqual(reason.shouldReconnect, true)
+        }
+        for reason: MeetingCaptureStopReason in [.screenLocked, .sleep, .userRequested] {
+            expectEqual(reason.shouldReconnect, false)
+        }
+    }
+
     private func temporary() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

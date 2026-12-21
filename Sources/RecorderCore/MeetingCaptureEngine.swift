@@ -17,6 +17,36 @@ public struct MeetingCaptureWindow: Identifiable, Sendable, Equatable {
     public let frame: CGRect
     public let isOnScreen: Bool
     public var id: CGWindowID { windowID }
+    public init(windowID: CGWindowID, title: String, appName: String, bundleID: String,
+                frame: CGRect, isOnScreen: Bool) {
+        self.windowID = windowID
+        self.title = title
+        self.appName = appName
+        self.bundleID = bundleID
+        self.frame = frame
+        self.isOnScreen = isOnScreen
+    }
+
+    // 腾讯会议首页和会议画面是两个不同窗口。首页只能由用户明确选择。
+    public static func candidates(_ windows: [Self], previous: Self? = nil) -> [Self] {
+        windows.filter { w in
+            guard w.isTencentMeeting, w.isOnScreen else { return false }
+            if w.id == previous?.id { return true }
+            guard w.frame.width >= 480, w.frame.height >= 300 else { return false }
+            let title = w.title.lowercased().replacingOccurrences(of: " ", with: "")
+            return !["腾讯会议", "tencentmeeting", "voovmeeting", "设置", "聊天", "成员", "会议列表"].contains(title)
+        }.sorted { a, b in
+            func rank(_ w: Self) -> Int {
+                if w.id == previous?.id { return 3 }
+                if w.title == previous?.title { return 2 }
+                if ["腾讯会议窗口", "未命名窗口", ""].contains(w.title) || w.title.contains("共享") { return 1 }
+                return 0
+            }
+            if rank(a) != rank(b) { return rank(a) > rank(b) }
+            return a.frame.width * a.frame.height > b.frame.width * b.frame.height
+        }
+    }
+
     public var isTencentMeeting: Bool { bundleID == "com.tencent.meeting" }
 }
 
@@ -120,6 +150,13 @@ public enum MeetingCaptureStopReason: String, Sendable {
     case displayDisconnected
     case sleep
     case screenLocked
+
+    public var shouldReconnect: Bool {
+        switch self {
+        case .windowClosed, .windowNotVisible, .streamInterrupted, .displayDisconnected: return true
+        case .userRequested, .sleep, .screenLocked: return false
+        }
+    }
 
     public var message: String {
         switch self {
@@ -335,10 +372,11 @@ public final class MeetingCaptureEngine: NSObject, SCStreamOutput, SCStreamDeleg
         await performStop(reason: reason, emitEvent: true)
     }
 
-    private func performStop(reason: MeetingCaptureStopReason, emitEvent: Bool) async {
-        let snapshot = queue.sync { () -> (SCStream?, Bool) in
+    private func performStop(reason: MeetingCaptureStopReason, emitEvent: Bool, expectedGeneration: UUID? = nil) async {
+        let snapshot = queue.sync { () -> (SCStream?, UUID?) in
+            guard expectedGeneration == nil || expectedGeneration == self.generation else { return (nil, nil) }
             guard self.running || self.starting || self.stream != nil || self.sessionDirectory != nil else {
-                return (nil, false)
+                return (nil, nil)
             }
             self.expectingStop = true
             self.running = false
@@ -346,15 +384,17 @@ public final class MeetingCaptureEngine: NSObject, SCStreamOutput, SCStreamDeleg
             self.settleTimer?.cancel()
             self.settleTimer = nil
             self.settleToken = UUID()
-            return (self.stream, true)
+            return (self.stream, self.generation)
         }
-        guard snapshot.1 else { return }
+        guard let stopping = snapshot.1 else { return }
         if let capture = snapshot.0 { try? await capture.stopCapture() }
-        queue.sync {
+        let stopped = queue.sync { () -> Bool in
+            guard self.generation == stopping else { return false }
             self.finalizeSession()
             self.clearState()
+            return true
         }
-        if emitEvent { emit(.stopped(reason: reason)) }
+        if stopped && emitEvent { emit(.stopped(reason: reason)) }
     }
 
     // MARK: - 手动截图
@@ -608,8 +648,8 @@ public final class MeetingCaptureEngine: NSObject, SCStreamOutput, SCStreamDeleg
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         Task { [weak self] in
             guard let self else { return }
-            let snapshot = self.queue.sync { () -> (Bool, Bool, SCStream?, CGWindowID?) in
-                (self.running, self.expectingStop, self.stream, self.activeWindowID)
+            let snapshot = self.queue.sync { () -> (Bool, Bool, SCStream?, CGWindowID?, UUID) in
+                (self.running, self.expectingStop, self.stream, self.activeWindowID, self.generation)
             }
             guard snapshot.0, !snapshot.1, snapshot.2 === stream else { return }
             let stillExists: Bool
@@ -618,7 +658,7 @@ public final class MeetingCaptureEngine: NSObject, SCStreamOutput, SCStreamDeleg
             } else {
                 stillExists = false
             }
-            await self.performStop(reason: stillExists ? .streamInterrupted : .windowClosed, emitEvent: true)
+            await self.performStop(reason: stillExists ? .streamInterrupted : .windowClosed, emitEvent: true, expectedGeneration: snapshot.4)
         }
     }
 
@@ -797,9 +837,9 @@ public final class MeetingCaptureEngine: NSObject, SCStreamOutput, SCStreamDeleg
                 if let captureError = error as? MeetingCaptureError {
                     switch captureError {
                     case .windowUnavailable:
-                        await self.performStop(reason: .windowClosed, emitEvent: true)
+                        await self.performStop(reason: .windowClosed, emitEvent: true, expectedGeneration: gen)
                     case .windowNotVisible:
-                        await self.performStop(reason: .windowNotVisible, emitEvent: true)
+                        await self.performStop(reason: .windowNotVisible, emitEvent: true, expectedGeneration: gen)
                     default:
                         if stillActive { self.emit(.failed(Self.describe(error))) }
                     }

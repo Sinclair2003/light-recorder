@@ -15,7 +15,7 @@ struct PlaybackView: View {
                 Text("回放").foregroundStyle(.secondary).font(.caption)
                 Button { playback.seek(to: playback.position - 10) } label: { Image(systemName: "gobackward.10").font(.title3) }
                 Button { playback.toggle() } label: {
-                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 36)).foregroundStyle(Color.accentColor)
+                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 36)).foregroundStyle(.primary)
                 }.accessibilityLabel(playback.isPlaying ? "暂停播放" : "播放")
                 Button { playback.seek(to: playback.position + 10) } label: { Image(systemName: "goforward.10").font(.title3) }
                 Text(audioTimeText(playback.position)).monospacedDigit().font(.caption)
@@ -29,7 +29,7 @@ struct PlaybackView: View {
                 Slider(value: Binding(get: { Double(playback.volume) }, set: { playback.volume = Float($0) }), in: 0...1)
                     .frame(width: 72).accessibilityLabel("播放音量")
             }.buttonStyle(.borderless).disabled(disabled || playback.duration == 0)
-        }.padding(.horizontal, 16).padding(.vertical, 10)
+        }.padding(.horizontal, 17).padding(.vertical, 9).frogGlass().padding(.horizontal, 20).padding(.vertical, 12)
         .task(id: playback.url) {
             peaks = []
             guard let url = playback.url else { return }

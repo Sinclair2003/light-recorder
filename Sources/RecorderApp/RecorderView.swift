@@ -9,40 +9,57 @@ struct RecorderView: View {
     @EnvironmentObject var meetingCapture: MeetingCaptureModel
     @State private var preview: MeetingScreenshot?
     @State private var settings = false
-    @AppStorage("autoGenerateMeetingMaterials") private var autoExport = true
 
     var body: some View {
         VStack(spacing: 0) {
-            controls.padding(14)
+            controls.padding(.horizontal, 20).padding(.vertical, 12)
             status
-            Divider()
             HStack(spacing: 0) {
-                RecordingLibraryView(recorder: recorder, playback: recorder.playback, transcription: transcription)
-                    .frame(width: 212).background(.quaternary.opacity(0.35))
-                Divider()
+                RecordingLibraryView(recorder: recorder, playback: recorder.playback, transcription: transcription, materials: recorder.materials, live: live)
+                    .frame(width: 214)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 21))
+                    .overlay(RoundedRectangle(cornerRadius: 21).stroke(.white.opacity(0.24)))
+                    .padding(.leading, 10)
                 HStack(spacing: 0) {
                     ZStack {
-                        TranscriptionPanel(recorder: recorder, transcription: transcription, review: recorder.review)
-                            .frame(minWidth: 322, maxWidth: .infinity)
-                    }
+                        if live {
+                            livePanel
+                        } else {
+                            TranscriptionPanel(recorder: recorder, transcription: transcription, review: recorder.review, materials: recorder.materials)
+                        }
+                    }.frame(minWidth: 322, maxWidth: .infinity)
                     .frame(width: preview == nil ? nil : 0)
                     .clipped().opacity(preview == nil ? 1 : 0)
                     .disabled(preview != nil).accessibilityHidden(preview != nil)
-                    if preview == nil { Divider() }
+                    if preview == nil { Divider().opacity(0.45).padding(.vertical, 20) }
                     MeetingCapturePage(model: meetingCapture, recorder: recorder, review: recorder.review, previewScreenshot: $preview)
                         .padding(12).frame(minWidth: 305, maxWidth: meetingCapture.screenshots.isEmpty ? 305 : .infinity)
                 }
+                .background(Color(nsColor: .textBackgroundColor).opacity(0.94), in: RoundedRectangle(cornerRadius: 21))
+                .padding(.horizontal, 10)
             }
-            Divider()
-            PlaybackView(playback: recorder.playback, review: recorder.review, disabled: recorder.busy || recorder.deletingRecording)
+            if !live {
+                PlaybackView(playback: recorder.playback, review: recorder.review, disabled: recorder.deletingRecording)
+            }
         }
         .frame(minWidth: 940, minHeight: 620)
+        .background {
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                RadialGradient(colors: [Color(red:0.38,green:0.69,blue:1).opacity(0.25), .clear], center:.topLeading,startRadius:0,endRadius:620)
+                RadialGradient(colors: [Color.blue.opacity(0.09), .clear],center:.bottomTrailing,startRadius:0,endRadius:460)
+            }.ignoresSafeArea()
+        }
         .onReceive(recorder.playback.$url) { url in
             guard recorder.review.audio != url else { return }
             preview = nil
             recorder.review.open(url)
-            if !meetingCapture.isMonitoring { meetingCapture.showLinked(recorder.review.value.folders) }
+            if !live { meetingCapture.showLinked(recorder.review.value.folders) }
             if let url, transcription.shownAudio != url { transcription.open(url) }
+        }
+        .onChange(of: live) { _, active in
+            preview = nil
+            if active { recorder.playback.pause() }
         }
         .onChange(of: recorder.hasSession) { _, active in if active { preview = nil } }
         .onChange(of: recorder.recordings.map(\.id), initial: true) { _, _ in
@@ -52,17 +69,37 @@ struct RecorderView: View {
         }
     }
 
+    private var live: Bool { recorder.busy || meetingCapture.isMonitoring }
+
+    private var livePanel: some View {
+        VStack(spacing: 14) {
+            MilkFrogBadge(size: 88)
+            Label(recorder.busy ? recorder.phaseText : "正在监测窗口",
+                  systemImage: recorder.busy ? "waveform" : "viewfinder")
+                .font(.headline).foregroundStyle(.secondary)
+            if recorder.busy {
+                Text(recorder.timeText).font(.system(size: 38, weight: .medium, design: .rounded)).monospacedDigit()
+            }
+            HStack(spacing: 18) {
+                if recorder.hasSession { Label("\(recorder.liveReview.marks.count) 个重点", systemImage: "star") }
+                Label("\(meetingCapture.screenshots.count) 张截图", systemImage: "photo.stack")
+            }.foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var controls: some View {
         HStack(spacing: 14) {
-            if let icon = AppArtwork.image { Image(nsImage: icon).resizable().frame(width: 38,height: 38) }
-            Text("轻录").font(.title2.bold())
+            HStack(spacing: 9) {
+                MilkFrogBadge(size: 42)
+                Text("轻录").font(.system(size: 19, weight: .semibold, design: .rounded))
+            }.frame(width: 182, alignment: .leading)
             Spacer(minLength: 0)
             VStack(alignment: .leading, spacing: 4) {
                 Text("录音来源").font(.caption).foregroundStyle(.secondary)
                 Picker("录音来源", selection: Binding(get: { recorder.mode }, set: { mode in Task { await recorder.changeMode(mode) } })) {
                     ForEach(CaptureMode.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("captureMode")
-            }.disabled(!recorder.canConfigure)
+            }.frame(maxWidth: 348).disabled(!recorder.canConfigure)
             VStack(alignment: .leading, spacing: 4) {
                 Text("麦克风").font(.caption).foregroundStyle(.secondary)
                 Picker("麦克风", selection: Binding(get: { recorder.microphoneID }, set: { id in Task { await recorder.changeMicrophone(id) } })) {
@@ -82,12 +119,19 @@ struct RecorderView: View {
                     .buttonStyle(.borderedProminent).tint(.red).controlSize(.large)
                     .disabled(!(recorder.recording || recorder.paused) || recorder.changingControls || meetingCapture.isBusy)
             } else {
-                Button(recorder.busy ? recorder.phaseText : "开始录音", systemImage: "record.circle") { Task { await recorder.start() } }
-                    .buttonStyle(.borderedProminent).tint(.red).controlSize(.large)
-                    .disabled(recorder.busy || recorder.deletingRecording || transcription.isRunning || recorder.preparingScreens || recorder.materials.isGenerating || meetingCapture.isBusy)
+                Button { Task { await recorder.start() } } label: {
+                    HStack(spacing: 8) {
+                        Circle().fill(.red).frame(width: 11, height: 11).padding(3).background(.red.opacity(0.12), in: Circle())
+                        Text(recorder.busy ? recorder.phaseText : "开始录音").fontWeight(.medium)
+                    }.padding(.horizontal, 14).frame(height: 37).frogGlass()
+                }.buttonStyle(.plain)
+                    .disabled(recorder.busy || recorder.deletingRecording || recorder.preparingScreens || meetingCapture.isBusy)
+                NextTimeOverrideControl().disabled(recorder.busy)
             }
-            Button { settings.toggle() } label: { Image(systemName: "gearshape") }.buttonStyle(.plain)
-                .help("保存位置、自动转写和恢复").popover(isPresented: $settings) { preferences }
+            Button { settings.toggle() } label: { Image(systemName: "slider.horizontal.3").frame(width: 37,height: 37).frogGlass() }.buttonStyle(.plain)
+                .help("保存位置、命名、自动转写和恢复").popover(isPresented: $settings) {
+                    SettingsPane(recorder: recorder, transcription: transcription)
+                }
         }
     }
 
@@ -117,33 +161,9 @@ struct RecorderView: View {
             Text(notice).foregroundStyle(.secondary).font(.caption).padding(.bottom, 6)
         }
         if !recorder.recoveries.isEmpty && !recorder.busy {
-            Button("有 \(recorder.recoveries.count) 段录音可恢复，打开保存设置") { settings = true }.buttonStyle(.link).padding(.bottom, 6)
+            Button("有 \(recorder.recoveries.count) 段录音可恢复，打开设置") { settings = true }.buttonStyle(.link).padding(.bottom, 6)
         }
         MaterialsStatus(model: recorder.materials)
-    }
-
-    private var preferences: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("保存与转写").font(.headline)
-            Text(recorder.destination.path).font(.caption).textSelection(.enabled)
-            HStack {
-                Button("更改保存位置…") { recorder.chooseDestination() }.disabled(recorder.busy)
-                Button("刷新麦克风") { recorder.refreshDevices() }
-            }
-            Toggle("带截图的录音结束后自动转写并导出副本到桌面", isOn: $autoExport)
-            if !transcription.engineAvailable {
-                Button(transcription.installingEngine ? transcription.installStatus : "下载转写模型（约 2.2 GB）") { transcription.downloadEngine() }
-                    .disabled(transcription.installingEngine)
-            }
-            Button("选择本地转写环境…") { transcription.selectEngine() }.disabled(transcription.isRunning)
-            Text("关闭窗口后仍会录音。录音时暂停回放，避免重复收音。").font(.caption).foregroundStyle(.secondary)
-            ForEach(recorder.recoveries) { item in
-                HStack {
-                    Text(dateTitle(item.info.createdAt) + " · " + audioTimeText(item.seconds))
-                    Button("恢复保存") { Task { await recorder.recover(item) } }.disabled(recorder.busy || transcription.isRunning)
-                }
-            }
-        }.padding(18).frame(width: 390)
     }
 }
 
@@ -152,10 +172,16 @@ private struct MaterialsStatus: View {
     @State private var dismissed = false
     var body: some View {
         HStack {
-            if model.isGenerating { ProgressView().controlSize(.small); Text(model.status) }
+            if let job = model.queue.current {
+                ProgressView().controlSize(.small)
+                Text("后台 · " + job.audio.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                Text(model.status).lineLimit(1)
+                if model.queue.waiting > 0 { Text("另有 \(model.queue.waiting) 段排队") }
+                if model.canCancel { Button("停止本段转写") { model.cancelCurrent() }.buttonStyle(.link) }
+            }
             else if !dismissed && (model.error != nil || model.outputFolder != nil) {
                 Text(model.error ?? model.status)
-                if let folder = model.outputFolder { Button("打开桌面") { NSWorkspace.shared.open(folder) } }
+                if let folder = model.outputFolder { Button("打开导出文件夹") { NSWorkspace.shared.open(folder) } }
                 Button("关闭") { dismissed = true }.buttonStyle(.link)
             }
         }.font(.caption).onChange(of: model.isGenerating) { _, _ in dismissed = false }
@@ -179,5 +205,30 @@ struct LevelMeter: View {
 }
 
 private enum AppArtwork {
-    static let image: NSImage? = Bundle.main.url(forResource: "AppIcon", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+    static let image: NSImage? = Bundle.main.url(forResource: "MilkFrog", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+}
+
+struct MilkFrogBadge: View {
+    let size: CGFloat
+    var body: some View {
+        if let icon = AppArtwork.image {
+            Image(nsImage: icon).resizable().scaledToFill()
+                .frame(width: size, height: size).scaleEffect(1.21)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.255, style: .continuous))
+                .shadow(color: Color.blue.opacity(0.13), radius: 5, y: 2)
+                .accessibilityLabel("奶蛙")
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func frogGlass() -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular, in: Capsule())
+        } else {
+            self.background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.35)))
+                .shadow(color: .black.opacity(0.07), radius: 6, y: 2)
+        }
+    }
 }

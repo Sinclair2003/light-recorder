@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Read back final offline evidence, installed app, archive and source hashes."""
+import argparse
 import hashlib
 import json
 import plistlib
@@ -12,7 +13,9 @@ from pathlib import Path
 from zipfile import ZipFile
 
 root = Path(__file__).resolve().parent.parent
-app = Path.home() / 'Applications' / '轻录.app'
+parser = argparse.ArgumentParser()
+parser.add_argument('--archive-only', action='store_true', help='Validate a staged build without touching the installed app or its release report')
+archive_only = parser.parse_args().archive_only
 archive_path = root / 'dist/轻录-mac.zip'
 report_path = root / 'artifacts/final-test-report.json'
 report = json.loads(report_path.read_text())
@@ -20,6 +23,9 @@ required = {'recording_mode_and_input_fallback', 'reconnect_generation_and_backo
             'pause_timeline_excludes_intervals', 'pipeline_pause_resume_same_file', 'finish_paused_and_checkpoint_recovery',
             'live_mode_switch_audio_boundaries', 'live_microphone_switch_filters_old_device',
             'paused_mode_change_and_permission_delta', 'trash_synthetic_fixture_and_restore', 'trash_rejects_unsafe_targets',
+            'materials_queue', 'settings_once_start', 'settings_auto_transcript', 'settings_template_rendering', 'settings_migration_and_file_roundtrip', 'settings_snapshot_export_and_archive',
+            'settings_snapshot_recovery_keeps_recording_time_config', 'settings_snapshot_fallback_destination',
+            'settings_library_deep_scan',
             'source_clock_glitch_requests_reconnect',
             'pipeline_reconnect_same_timeline', 'microphone_absence_requests_reconnect', 'recording_library_and_metadata',
             'older_session_schema', 'playback_pause_seek_resume_MUTED_SYNTHETIC', 'native_pcm_formats',
@@ -27,13 +33,19 @@ required = {'recording_mode_and_input_fallback', 'reconnect_generation_and_backo
             'duplicate_buffers', 'invalid_audio_and_backlog', 'pre_roll_trim', 'four_hour_timeline_OFFLINE',
             'pcm_segments_to_aac', 'active_segment_crash_recovery', 'missing_segment_preserves_cache',
             'export_retry_new_destination', 'invalid_and_empty_recording', 'four_hour_disk_aac_OFFLINE',
-            'review_search_and_time', 'meeting_saved_view_comparison', 'meeting_frame_change_and_settings', 'meeting_content_hash_and_duplicate_filter',
+            'meeting_recovery', 'review_search_and_time', 'meeting_saved_view_comparison', 'meeting_frame_change_and_settings', 'meeting_content_hash_and_duplicate_filter',
             'meeting_live_settings_update', 'meeting_visible_content_detection',
             'meeting_session_scan_and_screenshot_order', 'meeting_session_trash_rejects_unsafe_targets',
             'meeting_trash_rejects_unsafe_targets'}
 assert {item['name'] for item in report['results']} == required
 assert all(item['status'] == 'passed' for item in report['results'])
 assert report['evidence'] == 'synthetic_offline_only_no_microphone_or_system_capture'
+if archive_only:
+    staging = tempfile.TemporaryDirectory(prefix='light-recorder-staged-')
+    subprocess.run(['ditto', '-x', '-k', str(archive_path), staging.name], check=True)
+    app = Path(staging.name) / '轻录.app'
+else:
+    app = Path.home() / 'Applications' / '轻录.app'
 subprocess.run(['codesign', '--verify', '--strict', str(app)], check=True)
 with ZipFile(archive_path) as archive:
     assert archive.testzip() is None
@@ -47,8 +59,9 @@ with ZipFile(archive_path) as archive:
     assert archive.read('轻录.app/Contents/Resources/TranscribeWorker.py') == (root / 'Resources/TranscribeWorker.py').read_bytes()
     assert '轻录.app/Contents/Resources/FunASREngine/python/bin/python3.11' in archive.namelist()
 with tempfile.TemporaryDirectory(prefix='light-recorder-package-check-') as directory:
-    subprocess.run(['ditto', '-x', '-k', str(archive_path), directory], check=True)
-    extracted = Path(directory) / '轻录.app'
+    if not archive_only:
+        subprocess.run(['ditto', '-x', '-k', str(archive_path), directory], check=True)
+    extracted = app if archive_only else Path(directory) / '轻录.app'
     assert (extracted / 'Contents/MacOS/SimpleRecorder').stat().st_mode & 0o111
     subprocess.run(['codesign', '--verify', '--strict', str(extracted)], check=True)
     # Bundle signing changes the Mach-O signature; compare unsigned temporary copies.
@@ -70,12 +83,18 @@ with tempfile.TemporaryDirectory(prefix='light-recorder-package-check-') as dire
     assert normalized[0] == normalized[1]
 with (app / 'Contents/Info.plist').open('rb') as handle:
     identity = plistlib.load(handle)
+with (root / 'Resources/Info.plist').open('rb') as handle:
+    repo_identity = plistlib.load(handle)
 assert identity['CFBundleIdentifier'] == 'cn.local.lightrecorder'
-assert identity['CFBundleShortVersionString'] == '0.6.0'
+assert identity['CFBundleShortVersionString'] == repo_identity['CFBundleShortVersionString']
 engine = app / 'Contents/Resources/FunASREngine'
 assert (engine / 'python/bin/python3.11').is_file()
 assert (engine / '.cache/modelscope/models').is_dir()
 subprocess.run(['python3', '-m', 'unittest', 'discover', '-s', 'Tests', '-p', 'TranscriptionWorkerTests.py'], cwd=root, check=True)
+if archive_only:
+    staging.cleanup()
+    print('PASS: offline tests, worker tests, archive integrity, signature, runtime and current build match. Installed app untouched.')
+    raise SystemExit(0)
 paths = [root / 'Package.swift', *sorted((root / 'Sources').rglob('*.swift')),
          *sorted((root / 'Tests').rglob('*.swift')), *sorted((root / 'scripts').glob('*')),
          root / 'Resources/Info.plist', root / 'Resources/LightRecorder.icns', root / 'Resources/AppIcon.png',
