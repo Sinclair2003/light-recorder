@@ -1,0 +1,24 @@
+<Window x:Class="LightRecorder.Windows.NextTimePane"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="仅下次生效" Width="420" Height="260" WindowStartupLocation="CenterOwner"
+        FontFamily="{StaticResource BrandFont}" Background="#F7F8FC" ResizeMode="NoResize">
+    <StackPanel Margin="18">
+        <TextBlock Text="仅下次生效" FontWeight="Bold" FontSize="15" Margin="0,0,0,10"/>
+        <TextBlock Text="下一次录音的临时设置；录音开始后自动恢复默认。" FontSize="11"
+                   Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+        <TextBlock Text="本次保存到" FontSize="11" Foreground="{StaticResource MutedBrush}"/>
+        <TextBlock x:Name="DirectoryText" FontSize="12" TextWrapping="Wrap" Margin="0,2,0,6"/>
+        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+            <Button Content="更改…" Click="OnChooseDirectory" Style="{StaticResource ToolButton}"/>
+            <Button Content="清除" Click="OnClearDirectory" Style="{StaticResource ToolButton}"/>
+        </StackPanel>
+        <TextBlock Text="自动转写并导出素材" FontSize="11" Foreground="{StaticResource MutedBrush}"/>
+        <ComboBox x:Name="AutoChoiceBox" Width="220" HorizontalAlignment="Left" SelectionChanged="OnAutoChoiceChanged">
+            <ComboBoxItem Content="跟随默认设置"/>
+            <ComboBoxItem Content="本次开启"/>
+            <ComboBoxItem Content="本次关闭"/>
+        </ComboBox>
+        <Button Content="完成" Click="OnClose" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Margin="0,18,0,0"/>
+    </StackPanel>
+</Window>

@@ -32,3 +32,8 @@ docs/verification/
 .vscode/
 __pycache__/
 *.pyc
+
+# .NET build outputs
+bin/
+obj/
+windows/publish/

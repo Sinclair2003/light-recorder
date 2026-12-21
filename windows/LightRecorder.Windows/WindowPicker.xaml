@@ -1,0 +1,16 @@
+<Window x:Class="LightRecorder.Windows.WindowPicker"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="选择要监测的窗口" Width="460" Height="460" WindowStartupLocation="CenterOwner"
+        FontFamily="{StaticResource BrandFont}" Background="#F7F8FC">
+    <DockPanel Margin="14">
+        <TextBlock DockPanel.Dock="Top" Text="选择要监测的窗口，开始后会在画面变化时自动保存截图。"
+                   FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+            <Button Content="刷新窗口" Click="OnRefresh" Style="{StaticResource ToolButton}" Margin="0,0,8,0"/>
+            <Button Content="取消" Click="OnCancel" Style="{StaticResource ToolButton}" Margin="0,0,8,0"/>
+            <Button Content="开始监测" Click="OnStart" Style="{StaticResource PrimaryButton}"/>
+        </StackPanel>
+        <ListBox x:Name="WindowsList" Background="White" BorderBrush="{StaticResource CardBorderBrush}"/>
+    </DockPanel>
+</Window>
