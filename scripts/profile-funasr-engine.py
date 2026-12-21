@@ -11,7 +11,6 @@ parser.add_argument('--audio', required=True)
 parser.add_argument('--engine-root', required=True)
 parser.add_argument('--job-dir', required=True)
 parser.add_argument('--audit', required=True)
-parser.add_argument('--speaker', action='store_true')
 args = parser.parse_args()
 worker_file = Path(__file__).resolve().parents[1] / 'Resources/TranscribeWorker.py'
 spec = importlib.util.spec_from_file_location('lightrec_worker', worker_file)
@@ -29,6 +28,4 @@ def audited(*values, **keywords):
 
 worker.transcribe_pass = audited
 sys.argv = [str(worker_file), '--audio', args.audio, '--engine-root', args.engine_root, '--job-dir', args.job_dir]
-if args.speaker:
-    sys.argv.append('--speaker')
 sys.exit(worker.main())

@@ -6,267 +6,187 @@ import UniformTypeIdentifiers
 struct RecorderView: View {
     @EnvironmentObject var recorder: RecorderModel
     @EnvironmentObject var transcription: TranscriptionModel
-    @State private var showingTranscription = false
-    @State private var transcriptionAudio: URL?
-    @State private var importedTranscriptionAudio: [URL] = []
+    @EnvironmentObject var meetingCapture: MeetingCaptureModel
+    @State private var preview: MeetingScreenshot?
+    @State private var settings = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                if let icon = AppArtwork.image {
-                    Image(nsImage: icon).resizable().frame(width: 56, height: 56)
+        VStack(spacing: 0) {
+            controls.padding(.horizontal, 20).padding(.vertical, 12)
+            status
+            HStack(spacing: 0) {
+                RecordingLibraryView(recorder: recorder, playback: recorder.playback, transcription: transcription, materials: recorder.materials, live: live)
+                    .frame(width: 214)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 21))
+                    .overlay(RoundedRectangle(cornerRadius: 21).stroke(.white.opacity(0.24)))
+                    .padding(.leading, 10)
+                HStack(spacing: 0) {
+                    ZStack {
+                        if live {
+                            livePanel
+                        } else {
+                            TranscriptionPanel(recorder: recorder, transcription: transcription, review: recorder.review, materials: recorder.materials)
+                        }
+                    }.frame(minWidth: 322, maxWidth: .infinity)
+                    .frame(width: preview == nil ? nil : 0)
+                    .clipped().opacity(preview == nil ? 1 : 0)
+                    .disabled(preview != nil).accessibilityHidden(preview != nil)
+                    if preview == nil { Divider().opacity(0.45).padding(.vertical, 20) }
+                    MeetingCapturePage(model: meetingCapture, recorder: recorder, review: recorder.review, previewScreenshot: $preview)
+                        .padding(12).frame(minWidth: 305, maxWidth: meetingCapture.screenshots.isEmpty ? 305 : .infinity)
                 }
-                Text(showingTranscription ? "录音文字转写 Beta" : "轻录").font(.system(size: 22, weight: .semibold))
-                Spacer()
-                if recorder.hasSession {
-                    Label(recorder.paused ? "录音已暂停" : recorder.phaseText, systemImage: recorder.paused ? "pause.circle.fill" : "record.circle.fill")
-                        .foregroundStyle(recorder.paused ? .orange : .red)
-                }
-                if showingTranscription {
-                    Button("返回录音", systemImage: "chevron.left") { showingTranscription = false }
-                } else {
-                    Button("录音文字转写 Beta", systemImage: "text.bubble") {
-                        if let running = transcription.runningAudio { transcriptionAudio = running }
-                        showingTranscription = true
-                    }
-                }
+                .background(Color(nsColor: .textBackgroundColor).opacity(0.94), in: RoundedRectangle(cornerRadius: 21))
+                .padding(.horizontal, 10)
             }
-            if showingTranscription {
-                TranscriptionPage(recorder: recorder, transcription: transcription,
-                                  selection: $transcriptionAudio, importedAudio: $importedTranscriptionAudio)
-            } else {
-                HStack(alignment: .top, spacing: 20) {
-                    ScrollView {
-                        recordingPanel.padding(.trailing, 4)
-                    }.frame(width: 360)
-                    Divider()
-                    RecordingLibraryView(recorder: recorder, playback: recorder.playback)
-                }
+            if !live {
+                PlaybackView(playback: recorder.playback, review: recorder.review, disabled: recorder.deletingRecording)
             }
         }
-        .padding(20).frame(minWidth: 900, minHeight: 620)
+        .frame(minWidth: 940, minHeight: 620)
+        .background {
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                RadialGradient(colors: [Color(red:0.38,green:0.69,blue:1).opacity(0.25), .clear], center:.topLeading,startRadius:0,endRadius:620)
+                RadialGradient(colors: [Color.blue.opacity(0.09), .clear],center:.bottomTrailing,startRadius:0,endRadius:460)
+            }.ignoresSafeArea()
+        }
+        .onReceive(recorder.playback.$url) { url in
+            guard recorder.review.audio != url else { return }
+            preview = nil
+            recorder.review.open(url)
+            if !live { meetingCapture.showLinked(recorder.review.value.folders) }
+            if let url, transcription.shownAudio != url { transcription.open(url) }
+        }
+        .onChange(of: live) { _, active in
+            preview = nil
+            if active { recorder.playback.pause() }
+        }
+        .onChange(of: recorder.hasSession) { _, active in if active { preview = nil } }
+        .onChange(of: recorder.recordings.map(\.id), initial: true) { _, _ in
+            if recorder.playback.url == nil, !recorder.busy, let first = recorder.recordings.first {
+                recorder.selectRecording(first)
+            }
+        }
     }
 
-    private var recordingPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("录音来源").font(.headline)
-            Picker("录音来源", selection: Binding(get: { recorder.mode }, set: { value in Task { await recorder.changeMode(value) } })) {
-                ForEach(CaptureMode.allCases) { mode in Text(mode.title).tag(mode) }
-            }.pickerStyle(.segmented).labelsHidden().disabled(!recorder.canConfigure)
-                .accessibilityIdentifier("captureMode")
+    private var live: Bool { recorder.busy || meetingCapture.isMonitoring }
 
-            VStack(spacing: 16) {
-                Text(recorder.phaseText).font(.callout).foregroundStyle(.secondary)
-                Text(recorder.timeText).font(.system(size: 40, weight: .light, design: .monospaced)).monospacedDigit()
-                HStack(spacing: 20) {
-                    LevelMeter(title: "系统声音", icon: "speaker.wave.2", level: recorder.systemLevel, color: .blue, enabled: recorder.mode.needsSystem)
-                    LevelMeter(title: "麦克风", icon: "mic", level: recorder.micLevel, color: .teal, enabled: recorder.mode.needsMicrophone)
-                }
-                if recorder.phase == .saving { ProgressView(value: recorder.progress) }
+    private var livePanel: some View {
+        VStack(spacing: 14) {
+            MilkFrogBadge(size: 88)
+            Label(recorder.busy ? recorder.phaseText : "正在监测窗口",
+                  systemImage: recorder.busy ? "waveform" : "viewfinder")
+                .font(.headline).foregroundStyle(.secondary)
+            if recorder.busy {
+                Text(recorder.timeText).font(.system(size: 38, weight: .medium, design: .rounded)).monospacedDigit()
             }
-            .padding(20).frame(maxWidth: .infinity)
-            .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+            HStack(spacing: 18) {
+                if recorder.hasSession { Label("\(recorder.liveReview.marks.count) 个重点", systemImage: "star") }
+                Label("\(meetingCapture.screenshots.count) 张截图", systemImage: "photo.stack")
+            }.foregroundStyle(.secondary)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
-            if recorder.mode.needsMicrophone {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("麦克风", systemImage: "mic")
-                        Spacer()
-                        Button { recorder.refreshDevices() } label: { Image(systemName: "arrow.clockwise") }
-                            .buttonStyle(.borderless).disabled(!recorder.canConfigure).help("刷新麦克风")
+    private var controls: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 9) {
+                MilkFrogBadge(size: 42)
+                Text("轻录").font(.system(size: 19, weight: .semibold, design: .rounded))
+            }.frame(width: 182, alignment: .leading)
+            Spacer(minLength: 0)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("录音来源").font(.caption).foregroundStyle(.secondary)
+                Picker("录音来源", selection: Binding(get: { recorder.mode }, set: { mode in Task { await recorder.changeMode(mode) } })) {
+                    ForEach(CaptureMode.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("captureMode")
+            }.frame(maxWidth: 348).disabled(!recorder.canConfigure)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("麦克风").font(.caption).foregroundStyle(.secondary)
+                Picker("麦克风", selection: Binding(get: { recorder.microphoneID }, set: { id in Task { await recorder.changeMicrophone(id) } })) {
+                    Text("自动（优先内置）").tag("")
+                    ForEach(recorder.microphones, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+                    if !recorder.microphoneID.isEmpty && !recorder.microphones.contains(where: { $0.uniqueID == recorder.microphoneID }) {
+                        Text("已断开（自动回退）").tag(recorder.microphoneID)
                     }
-                    Picker("麦克风", selection: Binding(get: { recorder.microphoneID }, set: { value in Task { await recorder.changeMicrophone(value) } })) {
-                        Text("自动（优先内置麦克风）").tag("")
-                        ForEach(recorder.microphones, id: \.uniqueID) { device in Text(device.localizedName).tag(device.uniqueID) }
-                        if !recorder.microphoneID.isEmpty, !recorder.microphones.contains(where: { $0.uniqueID == recorder.microphoneID }) {
-                            Text("所选设备已断开（自动回退）").tag(recorder.microphoneID)
-                        }
-                    }.labelsHidden().disabled(!recorder.canConfigure)
-                    Text(recorder.recording ? "当前：\(recorder.microphoneStatus)" : "录制中也可切换设备")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
+                }.labelsHidden().frame(width: 162).help(recorder.microphoneStatus)
+            }.disabled(!recorder.canConfigure || !recorder.mode.needsMicrophone)
+            Toggle("自动截图", isOn: Binding(get: { recorder.pairScreens }, set: { enabled in Task { await recorder.setScreens(enabled) } }))
+                .toggleStyle(.switch).controlSize(.small)
+                .disabled(recorder.preparingScreens || meetingCapture.isBusy || !(recorder.recording || !recorder.busy))
+                .help("随录音监测指定窗口，未指定时寻找腾讯会议。可在截图设置中更改目标。")
             if recorder.hasSession {
-                HStack(spacing: 10) {
-                    Button {
-                        Task { if recorder.paused { await recorder.resume() } else { await recorder.pause() } }
-                    } label: {
-                        Label(recorder.paused ? "继续录音" : "暂停录音", systemImage: recorder.paused ? "play.fill" : "pause.fill")
-                            .frame(maxWidth: .infinity).padding(.vertical, 8)
-                    }.buttonStyle(.borderedProminent).tint(.blue).disabled(!recorder.canConfigure)
-                    Button { Task { await recorder.stop() } } label: {
-                        Label("结束并保存", systemImage: "stop.fill").frame(maxWidth: .infinity).padding(.vertical, 8)
-                    }.buttonStyle(.borderedProminent).tint(.red)
-                        .disabled((!recorder.recording && !recorder.paused) || recorder.changingControls)
-                }
+                Button("结束录音") { Task { await recorder.stop() } }
+                    .buttonStyle(.borderedProminent).tint(.red).controlSize(.large)
+                    .disabled(!(recorder.recording || recorder.paused) || recorder.changingControls || meetingCapture.isBusy)
             } else {
                 Button { Task { await recorder.start() } } label: {
-                    Label(recorder.busy ? recorder.phaseText : "开始录音", systemImage: "record.circle")
-                        .font(.system(size: 14, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
-                }.buttonStyle(.borderedProminent).tint(.blue).disabled(recorder.busy || recorder.deletingRecording || transcription.isRunning)
+                    HStack(spacing: 8) {
+                        Circle().fill(.red).frame(width: 11, height: 11).padding(3).background(.red.opacity(0.12), in: Circle())
+                        Text(recorder.busy ? recorder.phaseText : "开始录音").fontWeight(.medium)
+                    }.padding(.horizontal, 14).frame(height: 37).frogGlass()
+                }.buttonStyle(.plain)
+                    .disabled(recorder.busy || recorder.deletingRecording || recorder.preparingScreens || meetingCapture.isBusy)
+                NextTimeOverrideControl().disabled(recorder.busy)
             }
-            if transcription.isRunning { Text("转写期间暂不开始新录音").font(.caption).foregroundStyle(.secondary) }
-            if recorder.changingControls { ProgressView("正在应用录音设置…").font(.caption) }
-
-            Text(recorder.message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let notice = recorder.routeNotice {
-                Label(notice, systemImage: recorder.reconnecting ? "arrow.triangle.2.circlepath" : "info.circle")
-                    .font(.caption).foregroundStyle(recorder.reconnecting ? .orange : .secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
-            }
-            if let error = recorder.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-                Button("打开隐私与安全性设置") { recorder.openPrivacy() }.font(.caption)
-            }
-            if !recorder.recoveries.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("有 \(recorder.recoveries.count) 段录音等待保存").font(.callout.weight(.medium))
-                    ForEach(recorder.recoveries) { candidate in
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(candidate.info.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                Text(audioTimeText(candidate.seconds)).foregroundStyle(.secondary)
-                            }.font(.caption)
-                            Spacer()
-                            Button("恢复保存") { Task { await recorder.recover(candidate) } }.disabled(recorder.busy)
-                        }
-                    }
-                }.padding(10).background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            }
-            Divider()
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("保存位置 · M4A").font(.caption).foregroundStyle(.secondary)
-                    Text(recorder.destination.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                        .font(.caption).lineLimit(2).textSelection(.enabled)
+            Button { settings.toggle() } label: { Image(systemName: "slider.horizontal.3").frame(width: 37,height: 37).frogGlass() }.buttonStyle(.plain)
+                .help("保存位置、命名、自动转写和恢复").popover(isPresented: $settings) {
+                    SettingsPane(recorder: recorder, transcription: transcription)
                 }
-                Spacer()
-                Button("更改…") { recorder.chooseDestination() }.disabled(recorder.busy)
-            }
-            Text("关闭窗口后仍会录音")
-                .help("双路录音建议戴耳机；录制时请勿合盖或主动睡眠。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
-}
 
-struct RecordingLibraryView: View {
-    @ObservedObject var recorder: RecorderModel
-    @ObservedObject var playback: PlaybackController
-    @EnvironmentObject var transcription: TranscriptionModel
-    @State private var pendingDeletion: RecordingEntry?
-
-    private var selected: RecordingEntry? { recorder.recordings.first { $0.url == playback.url } }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("我的录音").font(.headline)
-                Text("\(recorder.recordings.count)").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button { recorder.refreshLibrary() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless).disabled(recorder.refreshingLibrary).help("刷新录音列表")
-                Button("打开文件夹", systemImage: "folder") { NSWorkspace.shared.open(recorder.destination) }.font(.caption)
-            }
-            if let warning = recorder.libraryWarning { Text(warning).font(.caption).foregroundStyle(.orange) }
-
-            if recorder.recordings.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "waveform").font(.system(size: 28)).foregroundStyle(.secondary)
-                    Text(recorder.refreshingLibrary ? "正在读取录音…" : "暂无录音").font(.headline)
-                    Text("完成的录音会显示在这里")
-                        .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(recorder.recordings) { entry in
-                            HStack(spacing: 10) {
-                                Button { recorder.selectRecording(entry) } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(entry.title).font(.callout.weight(.medium)).lineLimit(1).help(entry.url.path)
-                                        HStack(spacing: 8) {
-                                            Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                            Text(entry.duration.map(audioTimeText) ?? "时长不可读")
-                                        }.font(.caption).foregroundStyle(.secondary)
-                                        HStack(spacing: 8) {
-                                            if let mode = entry.modeTitle { Text(mode).foregroundStyle(.secondary) }
-                                            if entry.interruption != nil { Label("中断录音", systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
-                                            else if !entry.notices.isEmpty { Label("有录音提示", systemImage: "info.circle").foregroundStyle(.orange) }
-                                        }.font(.caption2)
-                                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                }.buttonStyle(.plain).disabled(recorder.busy || recorder.deletingRecording)
-                                Button { recorder.togglePlayback(entry) } label: {
-                                    Image(systemName: playback.url == entry.url && playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.system(size: 26)).foregroundStyle(.blue)
-                                }.buttonStyle(.plain).disabled(recorder.busy || recorder.deletingRecording)
-                                    .accessibilityLabel(playback.url == entry.url && playback.isPlaying ? "暂停\(entry.title)" : "播放\(entry.title)")
-                                Button { recorder.reveal(entry) } label: { Image(systemName: "folder") }
-                                    .buttonStyle(.borderless).help("在 Finder 中显示")
-                                Button(role: .destructive) { pendingDeletion = entry } label: { Image(systemName: "trash") }
-                                    .buttonStyle(.borderless).disabled(recorder.busy || recorder.deletingRecording || transcription.isRunning)
-                                    .help("删除录音（移到废纸篓）").accessibilityLabel("删除\(entry.title)")
-                            }
-                            .padding(10)
-                            .background(playback.url == entry.url ? Color.blue.opacity(0.08) : Color.secondary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }.frame(maxHeight: .infinity)
-            }
-
-            if let selected, !selected.notices.isEmpty || selected.interruption != nil {
-                ScrollView {
-                    Text(([selected.interruption].compactMap { $0 } + selected.notices).joined(separator: "\n"))
-                        .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }.frame(maxHeight: 60)
-            }
-            PlaybackView(playback: playback, disabled: recorder.busy || recorder.deletingRecording)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .alert("将录音移到废纸篓？", isPresented: Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }), presenting: pendingDeletion) { entry in
-            Button("移到废纸篓", role: .destructive) { Task { await recorder.trashRecording(entry) } }
-            Button("取消", role: .cancel) {}
-        } message: { entry in
-            Text("“\(entry.title)”会移到废纸篓，可在 Finder 中恢复。如果正在播放，会先停止播放。\(transcription.hasSavedTranscript(for: entry.url) ? " 转写文字会保留。" : "")")
-        }
-    }
-}
-
-struct PlaybackView: View {
-    @ObservedObject var playback: PlaybackController
-    let disabled: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(playback.url?.deletingPathExtension().lastPathComponent ?? "选择一段录音")
-                .font(.callout.weight(.medium)).lineLimit(1)
-            Slider(value: Binding(get: { playback.position }, set: { playback.seek(to: $0) }), in: 0...max(0.001, playback.duration))
-                .disabled(disabled || playback.duration == 0).accessibilityLabel("播放进度")
-            HStack {
-                Text(audioTimeText(playback.position))
-                Spacer()
-                Text(audioTimeText(playback.duration))
-            }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+    @ViewBuilder private var status: some View {
+        if recorder.busy {
             HStack(spacing: 16) {
-                Button { playback.seek(to: playback.position - 10) } label: { Image(systemName: "gobackward.10") }.help("后退10秒")
-                Button { playback.toggle() } label: {
-                    Image(systemName: playback.isPlaying ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 32))
-                }.accessibilityLabel(playback.isPlaying ? "暂停播放" : "开始播放").foregroundStyle(.blue)
-                Button { playback.stop() } label: { Image(systemName: "stop.fill") }.help("停止播放")
-                Button { playback.seek(to: playback.position + 10) } label: { Image(systemName: "goforward.10") }.help("前进10秒")
-                Spacer()
-                Image(systemName: "speaker.wave.2").foregroundStyle(.secondary)
-                Slider(value: Binding(get: { Double(playback.volume) }, set: { playback.volume = Float($0) }), in: 0...1)
-                    .frame(width: 85).accessibilityLabel("播放音量")
-            }.buttonStyle(.borderless).disabled(disabled || playback.duration == 0)
-            if let error = playback.error { Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
-            if disabled { Text("录音或保存期间暂停回放，避免声音再次进入麦克风。").font(.caption).foregroundStyle(.secondary) }
-        }.padding(14).background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
+                Text(recorder.phaseText).foregroundStyle(recorder.paused ? Color.orange : .red)
+                Text(recorder.timeText).monospacedDigit().font(.title3)
+                if recorder.phase == .saving { ProgressView(value: recorder.progress) }
+                if recorder.hasSession {
+                    LevelMeter(title: "系统声音", icon: "speaker.wave.2", level: recorder.systemLevel, color: .blue, enabled: recorder.mode.needsSystem)
+                    LevelMeter(title: "麦克风", icon: "mic", level: recorder.micLevel, color: .teal, enabled: recorder.mode.needsMicrophone)
+                    Button("重点 \(recorder.liveReview.marks.count)", systemImage: "star") {
+                        recorder.liveReview.marks.append(recorder.duration)
+                    }.disabled(!recorder.recording)
+                    Button(recorder.paused ? "继续" : "暂停", systemImage: recorder.paused ? "play" : "pause") {
+                        Task { if recorder.paused { await recorder.resume() } else { await recorder.pause() } }
+                    }.disabled(!recorder.canConfigure || recorder.preparingScreens)
+                }
+            }.padding(.horizontal, 18).padding(.bottom, 10)
+        }
+        if let error = recorder.errorMessage {
+            HStack { Text(error).foregroundStyle(.red).textSelection(.enabled)
+                Button("隐私设置") { recorder.openPrivacy() }
+            }.font(.caption).padding(.bottom, 6)
+        } else if recorder.busy, let notice = recorder.routeNotice {
+            Text(notice).foregroundStyle(.secondary).font(.caption).padding(.bottom, 6)
+        }
+        if !recorder.recoveries.isEmpty && !recorder.busy {
+            Button("有 \(recorder.recoveries.count) 段录音可恢复，打开设置") { settings = true }.buttonStyle(.link).padding(.bottom, 6)
+        }
+        MaterialsStatus(model: recorder.materials)
     }
 }
 
+private struct MaterialsStatus: View {
+    @ObservedObject var model: MeetingMaterialsModel
+    @State private var dismissed = false
+    var body: some View {
+        HStack {
+            if let job = model.queue.current {
+                ProgressView().controlSize(.small)
+                Text("后台 · " + job.audio.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                Text(model.status).lineLimit(1)
+                if model.queue.waiting > 0 { Text("另有 \(model.queue.waiting) 段排队") }
+                if model.canCancel { Button("停止本段转写") { model.cancelCurrent() }.buttonStyle(.link) }
+            }
+            else if !dismissed && (model.error != nil || model.outputFolder != nil) {
+                Text(model.error ?? model.status)
+                if let folder = model.outputFolder { Button("打开导出文件夹") { NSWorkspace.shared.open(folder) } }
+                Button("关闭") { dismissed = true }.buttonStyle(.link)
+            }
+        }.font(.caption).onChange(of: model.isGenerating) { _, _ in dismissed = false }
+    }
+}
 struct LevelMeter: View {
     let title: String
     let icon: String
@@ -285,5 +205,30 @@ struct LevelMeter: View {
 }
 
 private enum AppArtwork {
-    static let image: NSImage? = Bundle.main.url(forResource: "AppIcon", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+    static let image: NSImage? = Bundle.main.url(forResource: "MilkFrog", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+}
+
+struct MilkFrogBadge: View {
+    let size: CGFloat
+    var body: some View {
+        if let icon = AppArtwork.image {
+            Image(nsImage: icon).resizable().scaledToFill()
+                .frame(width: size, height: size).scaleEffect(1.21)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.255, style: .continuous))
+                .shadow(color: Color.blue.opacity(0.13), radius: 5, y: 2)
+                .accessibilityLabel("奶蛙")
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func frogGlass() -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular, in: Capsule())
+        } else {
+            self.background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.35)))
+                .shadow(color: .black.opacity(0.07), radius: 6, y: 2)
+        }
+    }
 }

@@ -11,6 +11,27 @@ public struct SessionInfo: Codable, Sendable {
     public var mode: String?
     public var notices: [String]?
     public var sourceModes: [String]?
+    /// 录音开始时的存储配置快照；恢复导出时优先于当前全局设置。
+    public var storage: StorageSnapshot?
+}
+
+/// 一次录音开始时的存储决策快照。中断恢复导出时按它落盘，不受之后的全局设置变化影响。
+public struct StorageSnapshot: Codable, Sendable, Equatable {
+    public let directory: String
+    public let archiveDepth: ArchiveDepth
+    public let nameTemplate: String
+    public let materialsAutoGenerate: Bool
+    public let materials: MaterialsSettings?
+    public let transcription: TranscriptionSettings?
+    public init(directory: String, archiveDepth: ArchiveDepth, nameTemplate: String, materialsAutoGenerate: Bool,
+                materials: MaterialsSettings? = nil, transcription: TranscriptionSettings? = nil) {
+        self.materials = materials
+        self.transcription = transcription
+        self.directory = directory
+        self.archiveDepth = archiveDepth
+        self.nameTemplate = nameTemplate
+        self.materialsAutoGenerate = materialsAutoGenerate
+    }
 }
 
 public struct RecoverableSession: Identifiable, Sendable {
@@ -35,12 +56,13 @@ public final class RecordingSession: @unchecked Sendable {
 
     deinit { try? handle?.close() }
 
-    public init(root: URL, destination: URL, now: Date = Date(), mode: CaptureMode? = nil) throws {
+    public init(root: URL, destination: URL, now: Date = Date(), mode: CaptureMode? = nil, storage: StorageSnapshot? = nil) throws {
         let id = UUID()
         directory = root.appendingPathComponent(id.uuidString, isDirectory: true)
         info = SessionInfo(id: id, createdAt: now, destination: destination.path, state: "recording")
         info.mode = mode?.rawValue
         info.sourceModes = mode.map { [$0.rawValue] }
+        info.storage = storage
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try persist()
     }
@@ -108,6 +130,14 @@ public final class RecordingSession: @unchecked Sendable {
         try persist()
     }
 
+    /// 快照目录导出失败（如外置盘已移除）时的逃生舱：
+    /// 丢弃快照，改用指定目录并按旧版固定命名导出，让恢复流程可以继续。
+    public func fallbackToLegacyDestination(_ url: URL) throws {
+        info.storage = nil
+        info.destination = url.path
+        try persist()
+    }
+
     public func addNotice(_ notice: String) throws {
         var notices = info.notices ?? []
         if notices.last != notice { notices.append(notice) }
@@ -170,6 +200,37 @@ public final class RecordingSession: @unchecked Sendable {
         return (values[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
     }
 
+    /// 计算导出目标目录与不含扩展名的基础文件名。有快照时按快照（含归档层级、命名模板），
+    /// 否则保持旧版行为：info.destination 平铺 + 固定命名。
+    private static func exportTarget(for info: SessionInfo) -> (URL, String) {
+        if let snapshot = info.storage {
+            var directory = URL(fileURLWithPath: snapshot.directory, isDirectory: true)
+            for component in archiveComponents(snapshot.archiveDepth, date: info.createdAt) {
+                directory.appendPathComponent(component)
+            }
+            let name = NameTemplate.render(snapshot.nameTemplate,
+                                           date: info.createdAt,
+                                           uuid: info.id.uuidString,
+                                           mode: info.mode.flatMap(CaptureMode.init(rawValue:)),
+                                           interrupted: info.interruption != nil)
+            return (directory, name)
+        }
+        let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let suffix = info.interruption == nil ? "" : "_中断录音"
+        return (URL(fileURLWithPath: info.destination, isDirectory: true),
+                "录音_\(formatter.string(from: info.createdAt))\(suffix)_\(info.id.uuidString.prefix(6))")
+    }
+
+    /// 归档子目录：按年 → ["2026"]，按年-月 → ["2026","12"]；不分层为空。
+    private static func archiveComponents(_ depth: ArchiveDepth, date: Date) -> [String] {
+        let components = Calendar.current.dateComponents([.year, .month], from: date)
+        switch depth {
+        case .none: return []
+        case .year: return [String(components.year ?? 0)]
+        case .yearMonth: return [String(components.year ?? 0), String(format: "%02d", components.month ?? 0)]
+        }
+    }
+
     /// Never deletes cache on failure; publishes output only after decoding and length validation.
     public func export(progress: @Sendable (Double) -> Void = { _ in }) throws -> URL {
         guard finished else { throw RecordingError.invalidAudio }
@@ -178,7 +239,7 @@ public final class RecordingSession: @unchecked Sendable {
             total + Int64(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) / 4
         }
         guard frameCount > 0 else { throw RecordingError.emptyRecording }
-        let destination = URL(fileURLWithPath: info.destination, isDirectory: true)
+        let (destination, baseName) = Self.exportTarget(for: info)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         let estimatedBytes = frameCount / 48_000 * 24_000 + 64 * 1_024 * 1_024
         guard try Self.freeBytes(at: destination) > estimatedBytes else { throw RecordingError.diskSpace }
@@ -232,10 +293,7 @@ public final class RecordingSession: @unchecked Sendable {
             let check = AVAudioPCMBuffer(pcmFormat: verified.processingFormat, frameCapacity: 4096)!
             try verified.read(into: check)
             guard check.frameLength > 0 else { throw RecordingError.damagedSegment }
-            let formatter = DateFormatter(); formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            let suffix = info.interruption == nil ? "" : "_中断录音"
-            let name = "录音_\(formatter.string(from: info.createdAt))\(suffix)_\(info.id.uuidString.prefix(6)).m4a"
-            let final = destination.appendingPathComponent(name)
+            let final = StorageNaming.uniqueURL(in: destination, baseName: baseName, pathExtension: "m4a")
             try FileManager.default.moveItem(at: temporary, to: final)
             info.state = "completed"; info.exportedPath = final.path
             try persist()
